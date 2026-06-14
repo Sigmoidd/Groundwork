@@ -19,6 +19,81 @@ const port = 19_000 + Math.floor(Math.random() * 10_000);
 const baseUrl = `http://127.0.0.1:${port}`;
 const TEST_NOSTR_SECRET_KEY = `${'0'.repeat(63)}1`;
 
+function localDateString(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+const signingPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const signingPublicKey = signingPair.publicKey.export({ format: 'jwk' });
+const signingPrivateKey = signingPair.privateKey;
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
+}
+
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function canonicalForSignature(event) {
+  return stableStringify({
+    id: event.id || '',
+    kind: event.kind,
+    author: event.author,
+    createdAt: event.createdAt,
+    scope: event.scope || (event.kind === 'dm' ? 'private' : 'public'),
+    tile: event.tile || '',
+    recipient: event.recipient || '',
+    expiresAt: event.expiresAt || null,
+    body: event.body,
+  });
+}
+
+function canonicalForHash(event) {
+  return stableStringify({
+    kind: event.kind,
+    author: event.author,
+    createdAt: event.createdAt,
+    scope: event.scope || (event.kind === 'dm' ? 'private' : 'public'),
+    tile: event.tile || '',
+    recipient: event.recipient || '',
+    expiresAt: event.expiresAt || null,
+    body: event.body,
+  });
+}
+
+function signEvent(event) {
+  const normalized = {
+    scope: event.kind === 'dm' ? 'private' : 'public',
+    tile: '',
+    recipient: '',
+    expiresAt: null,
+    ...event,
+  };
+  normalized.id = normalized.id || sha256Hex(canonicalForHash(normalized));
+  normalized.sig = {
+    schema: 'groundwork.event.sig.v1',
+    alg: 'ECDSA-P-256-SHA256',
+    keyId: sha256Hex(stableStringify(signingPublicKey)),
+    publicKeyJwk: signingPublicKey,
+    signature: crypto.sign(
+      'sha256',
+      Buffer.from(canonicalForSignature(normalized)),
+      { key: signingPrivateKey, dsaEncoding: 'ieee-p1363' }
+    ).toString('base64url'),
+  };
+  return normalized;
+}
+
 const child = spawn(process.execPath, ['src/server.js'], {
   cwd: repoRelayDir,
   env: {
@@ -91,7 +166,7 @@ async function main() {
   };
   const publicWrite = await request('/v1/events', {
     method: 'POST',
-    body: JSON.stringify(publicEvent),
+    body: JSON.stringify(signEvent(publicEvent)),
   });
   assert.strictEqual(publicWrite.response.status, 202);
   assert.strictEqual(publicWrite.body.ok, true);
@@ -102,6 +177,98 @@ async function main() {
   assert.strictEqual(publicQuery.body.events.length, 1);
   assert.strictEqual(publicQuery.body.events[0].body.note, 'Smoke test fountain');
 
+  const unsignedWrite = await request('/v1/events', {
+    method: 'POST',
+    body: JSON.stringify({
+      kind: 'resource_pin',
+      author: 'spoof-device',
+      createdAt: Date.now(),
+      body: { resource: 'water', note: 'unsigned spoof attempt' },
+    }),
+  });
+  assert.strictEqual(unsignedWrite.response.status, 400);
+  assert.match(unsignedWrite.body.error, /signature is required/);
+
+  const eventStatusWrite = await request('/v1/events', {
+    method: 'POST',
+    body: JSON.stringify(signEvent({
+      kind: 'event_status',
+      author: 'smoke-device',
+      createdAt: Date.now(),
+      body: {
+        eventId: 'event-smoke',
+        status: 'host is coordinating',
+        note: 'Object-based event status only',
+      },
+    })),
+  });
+  assert.strictEqual(eventStatusWrite.response.status, 202);
+  const eventStatusQuery = await request('/v1/events?kind=event_status');
+  assert.strictEqual(eventStatusQuery.response.status, 200);
+  assert.strictEqual(eventStatusQuery.body.events.length, 1);
+  assert.strictEqual(eventStatusQuery.body.events[0].body.status, 'host is coordinating');
+
+  const hostedEventWrite = await request('/v1/events', {
+    method: 'POST',
+    body: JSON.stringify(signEvent({
+      kind: 'event_pin',
+      author: 'smoke-device',
+      createdAt: Date.now(),
+      body: {
+        title: 'Smoke hosted event',
+        organizer: 'Groundwork',
+        eventType: 'resource check',
+        date: localDateString(),
+        startTime: '00:00',
+        endTime: '23:59',
+        lat: 35.4676,
+        lng: -97.5164,
+        geofenceRadiusMeters: 250,
+      },
+    })),
+  });
+  assert.strictEqual(hostedEventWrite.response.status, 202);
+  const hostedEventId = hostedEventWrite.body.stored[0].id;
+  const attendancePolicy = await request('/v1/attendance/policy');
+  assert.strictEqual(attendancePolicy.response.status, 200);
+  assert.ok(attendancePolicy.body.policy.supportedSuites.some(item => item.suite === 'zk-geofence-v1' && item.status === 'reserved'));
+  const attendanceClaim = await request('/v1/attendance/geofence/claim', {
+    method: 'POST',
+    body: JSON.stringify({
+      schema: 'groundwork.attendance.geofence.claim.v1',
+      eventId: hostedEventId,
+      contactCode: 'gw-smoke-device',
+      proofSuite: 'browser-geofence-v0',
+      proof: {
+        inside: true,
+        distanceBucket: 'inside',
+        accuracyBucket: 'under-50m',
+      },
+    }),
+  });
+  assert.strictEqual(attendanceClaim.response.status, 201);
+  assert.strictEqual(attendanceClaim.body.credit.assurance, 'low');
+  assert.strictEqual(attendanceClaim.body.credit.proofSuite, 'browser-geofence-v0');
+  assert.strictEqual(Object.hasOwn(attendanceClaim.body.credit, 'lat'), false);
+  assert.strictEqual(Object.hasOwn(attendanceClaim.body.credit, 'lng'), false);
+  const duplicateAttendance = await request('/v1/attendance/geofence/claim', {
+    method: 'POST',
+    body: JSON.stringify({
+      eventId: hostedEventId,
+      contactCode: 'gw-smoke-device',
+      proofSuite: 'browser-geofence-v0',
+      proof: {
+        inside: true,
+        distanceBucket: 'inside',
+      },
+    }),
+  });
+  assert.strictEqual(duplicateAttendance.response.status, 409);
+  const attendanceCredits = await request('/v1/attendance/credits/gw-smoke-device');
+  assert.strictEqual(attendanceCredits.response.status, 200);
+  assert.strictEqual(attendanceCredits.body.credits.length, 1);
+  assert.strictEqual(attendanceCredits.body.credits[0].eventId, hostedEventId);
+
   const dmEvent = {
     kind: 'dm',
     author: 'smoke-device',
@@ -111,13 +278,55 @@ async function main() {
   };
   const dmWrite = await request('/v1/events', {
     method: 'POST',
-    body: JSON.stringify(dmEvent),
+    body: JSON.stringify(signEvent(dmEvent)),
   });
   assert.strictEqual(dmWrite.response.status, 202);
   const inbox = await request('/v1/inbox/cedar-fox');
   assert.strictEqual(inbox.response.status, 200);
   assert.strictEqual(inbox.body.events.length, 1);
   assert.strictEqual(inbox.body.events[0].scope, 'private');
+
+  const profileWrite = await request('/v1/events', {
+    method: 'POST',
+    body: JSON.stringify(signEvent({
+      kind: 'profile_card',
+      author: 'smoke-device',
+      createdAt: Date.now(),
+      body: {
+        schema: 'groundwork.profile.v1',
+        alias: 'SmokeDevice',
+        inboxId: 'gw-smoke-device',
+        contactCode: 'gw-smoke-device',
+        trustPhraseHash: crypto.createHash('sha256').update('oak/heron/41').digest('hex'),
+        signingPublicKey,
+        signingAlg: 'ECDSA-P-256-SHA256',
+        signingKeyId: sha256Hex(stableStringify(signingPublicKey)),
+        updatedAt: new Date().toISOString(),
+      },
+    })),
+  });
+  assert.strictEqual(profileWrite.response.status, 202);
+  assert.strictEqual(profileWrite.body.stored[0].lane.lane, 'identity');
+  const users = await request('/v1/users?q=Smoke');
+  assert.strictEqual(users.response.status, 200);
+  assert.strictEqual(users.body.users.length, 1);
+  assert.strictEqual(users.body.users[0].alias, 'SmokeDevice');
+  assert.strictEqual(users.body.users[0].contactCode, 'gw-smoke-device');
+
+  const leakyProfile = await request('/v1/events', {
+    method: 'POST',
+    body: JSON.stringify(signEvent({
+      kind: 'profile_card',
+      author: 'leaky-device',
+      createdAt: Date.now(),
+      body: {
+        alias: 'Leaky',
+        recoveryWords: 'do not store these on the relay',
+        signingPublicKey,
+      },
+    })),
+  });
+  assert.strictEqual(leakyProfile.response.status, 400);
 
   const privateGroupPin = {
     kind: 'resource_pin',
@@ -138,7 +347,7 @@ async function main() {
   );
   const privatePinWrite = await request('/v1/events', {
     method: 'POST',
-    body: JSON.stringify(privateGroupPin),
+    body: JSON.stringify(signEvent(privateGroupPin)),
   });
   assert.strictEqual(privatePinWrite.response.status, 202);
   assert.strictEqual(privatePinWrite.body.stored[0].lane.lane, 'private');

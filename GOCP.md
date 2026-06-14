@@ -298,6 +298,9 @@ Session report (anonymized, optional WiFi push):
 
 ## 8. BILL OF MATERIALS — STATION V1
 
+This V1 BOM is the discrete-module reference build. For the lower-cost PCB
+implementation profile, see `GOCP_PCB_STATION_STANDARD.md`.
+
 ### Control Box (target: $42-50)
 
 |Component                        |Est cost|

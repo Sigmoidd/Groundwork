@@ -657,6 +657,46 @@ textarea { resize: vertical; }
 }
 
 .card-list { display: grid; gap: 12px; }
+.nearby-group-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.nearby-group-card,
+.nearby-empty {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.nearby-group-card h3,
+.nearby-empty p {
+  margin: 4px 0 0;
+}
+.nearby-group-card p {
+  margin: 6px 0 0;
+  color: var(--muted);
+}
+.nearby-group-kicker {
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+}
+.nearby-group-actions {
+  display: flex;
+  align-items: flex-end;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.nearby-empty {
+  grid-column: 1 / -1;
+  align-items: center;
+}
 .card {
   display: grid;
   gap: 12px;
@@ -1015,6 +1055,12 @@ textarea { resize: vertical; }
   line-height: 1.45;
 }
 .prose p { margin: 0; line-height: 1.65; }
+.policy-copy p { color: var(--muted); }
+.policy-copy strong { color: var(--text); }
+.policy-copy code {
+  color: #cfe7d0;
+  overflow-wrap: anywhere;
+}
 .checklist {
   margin: 0;
   padding-left: 18px;

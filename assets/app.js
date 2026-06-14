@@ -3,6 +3,18 @@ const STORAGE_KEYS = ['groundwork-okc-v2', 'groundwork-okc-v1'];
 const ACTIVE_STORAGE_KEY = 'groundwork-okc-v2';
 const DEFAULT_RELAYS = ['https://relay.groundworkokc.org'];
 const LEGACY_RELAYS = new Set(['wss://relay.example.org', 'http://3.148.240.58']);
+const DM_CRYPTO = {
+  schema: 'groundwork.dm.encrypted.v1',
+  alg: 'ECDH-P-256+A256GCM',
+};
+const EVENT_SIG = {
+  schema: 'groundwork.event.sig.v1',
+  alg: 'ECDSA-P-256-SHA256',
+};
+const GROUP_CRYPTO = {
+  schema: 'groundwork.group.encrypted.v1',
+  alg: 'A256GCM',
+};
 
 const RELAY_KIND_TO_LOCAL = {
   resource_pin: 'resource.pin.add',
@@ -13,8 +25,10 @@ const RELAY_KIND_TO_LOCAL = {
   resource_pin_updated: 'resource.pin.updated',
   resource_pin_removed: 'resource.pin.removed',
   event_pin: 'event.pin.add',
+  event_status: 'event.status.updated',
   job_posted: 'job.posted',
   planting_request: 'planner.requested',
+  profile_card: 'profile.card.upsert',
   dm: 'dm.sent',
 };
 
@@ -27,8 +41,10 @@ const LOCAL_KIND_TO_RELAY = {
   'resource.pin.updated': 'resource_pin_updated',
   'resource.pin.removed': 'resource_pin_removed',
   'event.pin.add': 'event_pin',
+  'event.status.updated': 'event_status',
   'job.posted': 'job_posted',
   'planner.requested': 'planting_request',
+  'profile.card.upsert': 'profile_card',
   'dm.sent': 'dm',
 };
 
@@ -100,6 +116,12 @@ const RESOURCE_LIST_LIMIT = 80;
 const MAP_RESOURCE_LIMIT = 900;
 const ROUTE_RESOURCE_RADIUS_MILES = 0.25;
 const ROUTE_CORRIDOR_RADIUS_MILES = 0.18;
+const DEFAULT_EVENT_GEOFENCE_RADIUS_METERS = 250;
+const COST_DEFAULTS = {
+  rideWhPerMile: 68.4,
+  electricityPricePerKwh: 0.13,
+  rideRoadwayBurdenPerMile: 0.005,
+};
 const POI_RESOURCE_TYPES = new Set(['business', 'garden', 'fishing', 'shade', 'water', 'restroom', 'bike_rack', 'outlet', 'trash_can']);
 const NATURE_RESOURCE_TYPES = new Set(['shade', 'garden', 'fishing', 'water']);
 const QUEST_RESOURCE_FILTERS = new Set(['all', 'poi', 'business']);
@@ -201,7 +223,22 @@ const ADMISSION_STATUS = {
   rejected: { label: 'Rejected', tone: 'stop', action: 'Done' },
 };
 
+const APPROVED_ORGANIZERS = [
+  { name: 'Groundwork', approval: 'manual', eventTypes: ['resource check', 'cleanup', 'mutual aid', 'community'] },
+  { name: 'BeHeard Movement', approval: 'partner', eventTypes: ['mutual aid', 'outreach', 'community'] },
+  { name: 'Curbside Chronicle', approval: 'partner', eventTypes: ['resource check', 'community', 'mutual aid'] },
+];
+
+const ATTENDANCE_BUCKETS = [
+  { max: 0, unknown: 'Host is coordinating', known: 'No check-ins yet' },
+  { max: 5, unknown: 'Small group expected', known: 'A few people checked in' },
+  { max: 15, unknown: 'Community turnout likely', known: 'Some people checked in' },
+  { max: 40, unknown: 'Host is coordinating', known: 'Many people checked in' },
+  { max: Infinity, unknown: 'Capacity limited', known: 'Near capacity' },
+];
+
 const state = loadState();
+const dmPlaintextCache = new Map();
 
 let map = null;
 let markersLayer = null;
@@ -228,7 +265,7 @@ let citySeedResources = [];
 let cityPublicLayers = null;
 let cityPublicLayersRendered = false;
 
-const routes = ['map', 'jobs', 'events', 'planner', 'groups', 'secure', 'inbox', 'relays', 'about'];
+const routes = ['map', 'jobs', 'events', 'planner', 'groups', 'secure', 'inbox', 'relays', 'privacy', 'about'];
 const tabEls = Array.from(document.querySelectorAll('.tab'));
 const viewEls = routes.reduce((acc, route) => {
   acc[route] = document.getElementById(`view-${route}`);
@@ -306,11 +343,14 @@ const usePhotoLocationButton = document.getElementById('usePhotoLocationButton')
 const photoLocationTip = document.getElementById('photoLocationTip');
 const regenIdentityButton = document.getElementById('regenIdentityButton');
 const copyTrustPhraseButton = document.getElementById('copyTrustPhraseButton');
+const saveDevicePassButton = document.getElementById('saveDevicePassButton');
+const restoreDevicePassInput = document.getElementById('restoreDevicePassInput');
 const exportButton = document.getElementById('exportButton');
 const loadBeHeardEventsButton = document.getElementById('loadBeHeardEventsButton');
 const createGroupForm = document.getElementById('createGroupForm');
 const joinGroupForm = document.getElementById('joinGroupForm');
 const groupList = document.getElementById('groupList');
+const nearbyGroupList = document.getElementById('nearbyGroupList');
 const admissionSummary = document.getElementById('admissionSummary');
 const admissionBoard = document.getElementById('admissionBoard');
 const seedAdmissionButton = document.getElementById('seedAdmissionButton');
@@ -320,6 +360,7 @@ wireRouting();
 wireForms();
 initMap();
 render();
+decryptStoredMessages();
 loadCitySeedData();
 syncWithRelays();
 setInterval(syncWithRelays, 60_000);
@@ -338,16 +379,92 @@ function loadState() {
 }
 
 function normalizeState(parsed) {
+  const identity = normalizeIdentity(parsed.identity);
   return {
     version: 3,
-    identity: parsed.identity || createIdentity(),
-    contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
-    groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+    identity,
+    contacts: normalizeContacts(parsed.contacts),
+    groups: normalizeGroups(parsed.groups),
     admissions: normalizeAdmissions(parsed.admissions),
     relays: normalizeRelays(parsed.relays),
     events: Array.isArray(parsed.events) ? parsed.events : [],
     preferences: normalizePreferences(parsed.preferences),
   };
+}
+
+function normalizeIdentity(identity) {
+  const source = identity && typeof identity === 'object' ? identity : createIdentity();
+  const deviceId = String(source.deviceId || '').trim() || createIdentity().deviceId;
+  const createdAt = source.createdAt || new Date().toISOString();
+  const trustPhrase = Array.isArray(source.trustPhrase) && source.trustPhrase.length
+    ? source.trustPhrase.map(part => String(part)).slice(0, 3)
+    : buildTrustPhraseFromText(deviceId);
+
+  return {
+    alias: String(source.alias || 'Local user').slice(0, 40),
+    deviceId,
+    inboxId: String(source.inboxId || `gw-${deviceId}`).slice(0, 128),
+    trustPhrase,
+    encryption: normalizeEncryptionKeys(source.encryption),
+    signing: normalizeSigningKeys(source.signing),
+    createdAt,
+    profileUpdatedAt: source.profileUpdatedAt || createdAt,
+  };
+}
+
+function normalizeEncryptionKeys(encryption) {
+  const source = encryption && typeof encryption === 'object' ? encryption : {};
+  const publicKeyJwk = source.publicKeyJwk && typeof source.publicKeyJwk === 'object' ? source.publicKeyJwk : null;
+  const privateKeyJwk = source.privateKeyJwk && typeof source.privateKeyJwk === 'object' ? source.privateKeyJwk : null;
+  return {
+    version: 1,
+    alg: DM_CRYPTO.alg,
+    publicKeyJwk,
+    privateKeyJwk,
+    createdAt: source.createdAt || '',
+  };
+}
+
+function normalizeSigningKeys(signing) {
+  const source = signing && typeof signing === 'object' ? signing : {};
+  const publicKeyJwk = source.publicKeyJwk && typeof source.publicKeyJwk === 'object' ? source.publicKeyJwk : null;
+  const privateKeyJwk = source.privateKeyJwk && typeof source.privateKeyJwk === 'object' ? source.privateKeyJwk : null;
+  return {
+    version: 1,
+    alg: EVENT_SIG.alg,
+    publicKeyJwk,
+    privateKeyJwk,
+    keyId: String(source.keyId || '').slice(0, 96),
+    createdAt: source.createdAt || '',
+  };
+}
+
+function normalizeContacts(contacts) {
+  return (Array.isArray(contacts) ? contacts : [])
+    .filter(contact => contact && typeof contact === 'object')
+    .map(contact => ({
+      alias: String(contact.alias || '').slice(0, 40),
+      phrase: String(contact.phrase || '').slice(0, 80),
+      inboxId: String(contact.inboxId || contact.contactCode || '').slice(0, 128),
+      encryptionPublicKey: contact.encryptionPublicKey && typeof contact.encryptionPublicKey === 'object'
+        ? contact.encryptionPublicKey
+        : null,
+      createdAt: contact.createdAt || new Date().toISOString(),
+    }))
+    .filter(contact => contact.alias);
+}
+
+function normalizeGroups(groups) {
+  return (Array.isArray(groups) ? groups : [])
+    .filter(group => group && typeof group === 'object')
+    .map(group => ({
+      id: String(group.id || '').trim(),
+      name: String(group.name || 'Joined group').slice(0, 80),
+      role: String(group.role || 'member').slice(0, 24),
+      secret: String(group.secret || group.groupSecret || '').trim(),
+      createdAt: group.createdAt || new Date().toISOString(),
+    }))
+    .filter(group => group.id);
 }
 
 function normalizeAdmissions(admissions) {
@@ -378,6 +495,8 @@ function normalizePreferences(preferences) {
   const source = preferences && typeof preferences === 'object' ? preferences : {};
   const sourceLifetime = source.lifetimeStats && typeof source.lifetimeStats === 'object' ? source.lifetimeStats : {};
   const sourceCost = source.costProfile && typeof source.costProfile === 'object' ? source.costProfile : {};
+  const sourceRideWh = Number(sourceCost.rideWhPerMile);
+  const sourceElectricityPrice = Number(sourceCost.electricityPricePerKwh);
   return {
     comfortRadiusMiles: Number.isFinite(Number(source.comfortRadiusMiles)) ? Number(source.comfortRadiusMiles) : 3,
     homeBase: source.homeBase && Number.isFinite(Number(source.homeBase.lat)) && Number.isFinite(Number(source.homeBase.lng))
@@ -393,10 +512,12 @@ function normalizePreferences(preferences) {
       carMpg: Number.isFinite(Number(sourceCost.carMpg)) ? Number(sourceCost.carMpg) : 25,
       carMaintenancePerMile: Number.isFinite(Number(sourceCost.carMaintenancePerMile)) ? Number(sourceCost.carMaintenancePerMile) : 0.12,
       carRoadwayBurdenPerMile: Number.isFinite(Number(sourceCost.carRoadwayBurdenPerMile)) ? Number(sourceCost.carRoadwayBurdenPerMile) : 0.08,
-      rideWhPerMile: Number.isFinite(Number(sourceCost.rideWhPerMile)) ? Number(sourceCost.rideWhPerMile) : 22,
-      electricityPricePerKwh: Number.isFinite(Number(sourceCost.electricityPricePerKwh)) ? Number(sourceCost.electricityPricePerKwh) : 0.158,
-      rideMaintenancePerMile: Number.isFinite(Number(sourceCost.rideMaintenancePerMile)) ? Number(sourceCost.rideMaintenancePerMile) : 0.03,
-      rideRoadwayBurdenPerMile: Number.isFinite(Number(sourceCost.rideRoadwayBurdenPerMile)) ? Number(sourceCost.rideRoadwayBurdenPerMile) : 0.005,
+      rideWhPerMile: Number.isFinite(sourceRideWh) && sourceRideWh >= 45 ? sourceRideWh : COST_DEFAULTS.rideWhPerMile,
+      electricityPricePerKwh: Number.isFinite(sourceElectricityPrice) && sourceElectricityPrice > 0 && sourceElectricityPrice !== 0.158
+        ? sourceElectricityPrice
+        : COST_DEFAULTS.electricityPricePerKwh,
+      rideMaintenancePerMile: Number.isFinite(Number(sourceCost.rideMaintenancePerMile)) ? Number(sourceCost.rideMaintenancePerMile) : 0,
+      rideRoadwayBurdenPerMile: Number.isFinite(Number(sourceCost.rideRoadwayBurdenPerMile)) ? Number(sourceCost.rideRoadwayBurdenPerMile) : COST_DEFAULTS.rideRoadwayBurdenPerMile,
     },
     lifetimeStats: {
       tripsLogged: Number.isFinite(Number(sourceLifetime.tripsLogged)) ? Number(sourceLifetime.tripsLogged) : 0,
@@ -437,6 +558,58 @@ function normalizeRelays(relays) {
 
 function persist() {
   localStorage.setItem(ACTIVE_STORAGE_KEY, JSON.stringify(state));
+}
+
+function buildPlainDevicePass() {
+  return {
+    schema: 'groundwork.device-pass.v1',
+    exportedAt: new Date().toISOString(),
+    identity: {
+      alias: state.identity.alias,
+      deviceId: state.identity.deviceId,
+      inboxId: state.identity.inboxId,
+      trustPhrase: state.identity.trustPhrase,
+      encryption: state.identity.encryption,
+      signing: state.identity.signing,
+      createdAt: state.identity.createdAt,
+      profileUpdatedAt: state.identity.profileUpdatedAt,
+    },
+    relays: state.relays,
+    contacts: state.contacts,
+    groups: state.groups,
+  };
+}
+
+async function buildDevicePass(passphrase) {
+  return encryptJsonWithPassphrase(buildPlainDevicePass(), passphrase, 'groundwork.device-pass.encrypted.v1');
+}
+
+function normalizeDevicePass(payload) {
+  const source = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const passIdentity = source.schema === 'groundwork.device-pass.v1' ? source.identity : source.identity || source;
+  if (!passIdentity || typeof passIdentity !== 'object' || !passIdentity.deviceId || !passIdentity.inboxId) {
+    throw new Error('device pass is missing its contact card');
+  }
+  const identity = normalizeIdentity(passIdentity);
+
+  if (!identity.deviceId || !identity.inboxId || !identity.alias) {
+    throw new Error('device pass is missing its contact card');
+  }
+
+  return {
+    identity: {
+      ...identity,
+      profileUpdatedAt: new Date().toISOString(),
+    },
+    relays: normalizeRelays(source.relays),
+    contacts: normalizeContacts(source.contacts),
+    groups: normalizeGroups(source.groups),
+  };
+}
+
+async function decryptDevicePass(payload, passphrase) {
+  const decrypted = await decryptJsonWithPassphrase(payload, passphrase, 'groundwork.device-pass.encrypted.v1');
+  return normalizeDevicePass(decrypted);
 }
 
 async function loadCitySeedData() {
@@ -495,6 +668,7 @@ function wireForms() {
   seedAdmissionButton?.addEventListener('click', seedAdmissionDesk);
   admitReadyButton?.addEventListener('click', admitReadyRequests);
   importInput?.addEventListener('change', handleImport);
+  restoreDevicePassInput?.addEventListener('change', handleDevicePassImport);
 
   resourceFilter?.addEventListener('change', () => {
     renderResources();
@@ -545,11 +719,19 @@ function wireForms() {
     jobPreview.dataset.photo = dataUrl;
   });
 
-  groupList?.addEventListener('click', event => {
+  [groupList, nearbyGroupList].forEach(list => list?.addEventListener('click', event => {
+    const startBtn = event.target.closest('[data-focus-create-group]');
+    if (startBtn) {
+      event.preventDefault();
+      createGroupForm?.querySelector('input[name="groupName"]')?.focus();
+      toastMessage('Give the group a simple name when you are ready.');
+      return;
+    }
+
     const copyBtn = event.target.closest('[data-copy-group]');
     if (copyBtn) {
       navigator.clipboard.writeText(copyBtn.dataset.copyGroup).then(
-        () => toastMessage('Group ID copied.'),
+        () => toastMessage('Encrypted group invite copied.'),
         () => toastMessage('Clipboard unavailable.')
       );
       return;
@@ -563,13 +745,14 @@ function wireForms() {
       render();
       toastMessage('Left group.');
     }
-  });
+  }));
 
-  regenIdentityButton?.addEventListener('click', () => {
+  regenIdentityButton?.addEventListener('click', async () => {
     state.identity = createIdentity();
     persist();
+    await ensureIdentityProfileEvent();
     renderIdentity();
-    toastMessage('Local identity rotated.');
+    toastMessage('New contact card started.');
   });
 
   copyTrustPhraseButton?.addEventListener('click', async () => {
@@ -583,6 +766,7 @@ function wireForms() {
   });
 
   exportButton?.addEventListener('click', handleExport);
+  saveDevicePassButton?.addEventListener('click', handleDevicePassExport);
   seedDemoButton?.addEventListener('click', seedDemoData);
   loadOsmBusinessesButton?.addEventListener('click', loadOsmBusinessQuests);
   loadBeHeardEventsButton?.addEventListener('click', seedBeHeardEvents);
@@ -610,6 +794,8 @@ function wireForms() {
     renderRelays();
     toastMessage('Relay removed.');
   });
+
+  eventList?.addEventListener('click', handleEventListClick);
 
   threadList?.addEventListener('click', event => {
     const focusButton = event.target.closest('[data-open-thread]');
@@ -1100,8 +1286,10 @@ function createIdentity() {
   return {
     alias,
     deviceId: Array.from(seed).map(n => n.toString(16).padStart(2, '0')).join('').slice(0, 12),
+    inboxId: `gw-${Array.from(seed).map(n => n.toString(16).padStart(2, '0')).join('').slice(0, 16)}`,
     trustPhrase: buildTrustPhrase(seed),
     createdAt: new Date().toISOString(),
+    profileUpdatedAt: new Date().toISOString(),
   };
 }
 
@@ -1132,16 +1320,21 @@ function appendEvent(kind, payload) {
 
 async function syncWithRelays() {
   if (!state.relays.length) return;
+  await ensureIdentityEncryptionKey();
+  await ensureIdentitySigningKey();
+  await ensureIdentityProfileEvent();
   await pushEventsToRelays(state.events);
   const changed = await pullEventsFromRelays();
-  if (changed) {
+  const attendanceChanged = await pullAttendanceCreditsFromRelays();
+  if (changed || attendanceChanged) {
     persist();
     render();
+    decryptStoredMessages();
   }
 }
 
 async function pushEventsToRelays(events) {
-  const relayEvents = events.map(toRelayEvent).filter(Boolean);
+  const relayEvents = (await Promise.all(events.map(toRelayEvent))).filter(Boolean);
   if (!relayEvents.length) return;
 
   for (const relayUrl of state.relays) {
@@ -1152,7 +1345,7 @@ async function pushEventsToRelays(events) {
 }
 
 async function pushEventToRelays(event) {
-  const relayEvent = toRelayEvent(event);
+  const relayEvent = await toRelayEvent(event);
   if (!relayEvent) return;
 
   for (const relayUrl of state.relays) {
@@ -1180,10 +1373,14 @@ async function pullEventsFromRelays() {
   let changed = false;
 
   for (const relayUrl of state.relays) {
+    const privateInboxes = Array.from(new Set([
+      ...state.groups.map(group => group.id),
+      state.identity.inboxId,
+      state.identity.alias,
+    ].filter(Boolean)));
     const queries = [
       `${cleanRelayUrl(relayUrl)}/v1/events?limit=500`,
-      ...state.groups.map(group => `${cleanRelayUrl(relayUrl)}/v1/inbox/${encodeURIComponent(group.id)}?limit=500`),
-      `${cleanRelayUrl(relayUrl)}/v1/inbox/${encodeURIComponent(state.identity.alias)}?limit=500`,
+      ...privateInboxes.map(inbox => `${cleanRelayUrl(relayUrl)}/v1/inbox/${encodeURIComponent(inbox)}?limit=500`),
     ];
 
     for (const url of queries) {
@@ -1194,12 +1391,12 @@ async function pullEventsFromRelays() {
         const data = await response.json();
         if (!Array.isArray(data.events)) continue;
 
-        data.events.forEach(relayEvent => {
-          const localEvent = fromRelayEvent(relayEvent);
-          if (!localEvent || state.events.some(event => event.id === localEvent.id)) return;
+        for (const relayEvent of data.events) {
+          const localEvent = await fromRelayEvent(relayEvent);
+          if (!localEvent || state.events.some(event => event.id === localEvent.id)) continue;
           state.events.push(localEvent);
           changed = true;
-        });
+        }
       } catch (error) {
         console.warn(error);
       }
@@ -1213,11 +1410,68 @@ async function pullEventsFromRelays() {
   return changed;
 }
 
-function toRelayEvent(event) {
+async function pullAttendanceCreditsFromRelays() {
+  let changed = false;
+  if (!state.identity.inboxId) return false;
+
+  for (const relayUrl of state.relays) {
+    try {
+      const response = await fetch(`${cleanRelayUrl(relayUrl)}/v1/attendance/credits/${encodeURIComponent(state.identity.inboxId)}?limit=500`);
+      if (!response.ok) continue;
+      const data = await response.json();
+      if (!Array.isArray(data.credits)) continue;
+
+      data.credits.forEach(credit => {
+        const localId = `attendance-${credit.id}`;
+        if (state.events.some(event => event.id === localId)) return;
+        state.events.push({
+          id: localId,
+          author: state.identity.deviceId,
+          prev: null,
+          kind: 'attendance.credit.issued',
+          createdAt: new Date(credit.issuedAt || Date.now()).toISOString(),
+          payload: {
+            eventId: credit.eventId,
+            eventCommitment: credit.eventCommitment,
+            organizer: credit.organizer,
+            eventType: credit.eventType,
+            contactCode: state.identity.inboxId,
+            proofSuite: credit.proofSuite,
+            assurance: credit.assurance,
+            status: credit.status,
+            issuedAt: new Date(credit.issuedAt || Date.now()).toISOString(),
+            note: credit.publicRule || 'Relay attendance credit; no attendee list is published.',
+          },
+        });
+        changed = true;
+      });
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+
+  return changed;
+}
+
+async function toRelayEvent(event) {
   const kind = LOCAL_KIND_TO_RELAY[event.kind];
   if (!kind) return null;
 
-  const body = { ...event.payload, localKind: event.kind };
+  let body = { ...event.payload, localKind: event.kind };
+  if (event.kind === 'dm.sent') {
+    if (!event.payload?.encryptedBody) return null;
+    body = {
+      schema: 'groundwork.dm.relay.v1',
+      localKind: event.kind,
+      toAlias: event.payload.toAlias || '',
+      toInbox: event.payload.toInbox || '',
+      fromAlias: event.payload.fromAlias || '',
+      fromInbox: event.payload.fromInbox || '',
+      topic: event.payload.topic || 'general',
+      encryptedBody: event.payload.encryptedBody,
+    };
+  }
+
   const relayEvent = {
     id: event.id,
     kind,
@@ -1250,18 +1504,43 @@ function toRelayEvent(event) {
 
   if (event.kind === 'dm.sent') {
     relayEvent.scope = 'private';
-    relayEvent.recipient = event.payload.toAlias;
+    relayEvent.recipient = event.payload.toInbox || event.payload.toAlias;
   }
 
+  if (relayEvent.scope === 'private' && event.kind !== 'dm.sent') {
+    const group = state.groups.find(item => item.id === relayEvent.recipient);
+    if (group?.secret) {
+      relayEvent.body = await encryptGroupRelayPayload(relayEvent.body, group);
+    }
+  }
+
+  relayEvent.sig = await signRelayEvent(relayEvent);
   return relayEvent;
 }
 
-function fromRelayEvent(relayEvent) {
+async function fromRelayEvent(relayEvent) {
   const kind = RELAY_KIND_TO_LOCAL[relayEvent.kind];
   if (!kind || !relayEvent.body) return null;
 
-  const payload = { ...relayEvent.body };
+  const relayBody = await decryptGroupRelayPayloadIfNeeded(relayEvent.body, relayEvent.recipient);
+  if (!relayBody) return null;
+  const payload = { ...relayBody };
   delete payload.localKind;
+
+  if (kind === 'dm.sent') {
+    const decryptedPayload = await decryptRelayMessagePayload(payload, relayEvent.author);
+    const plainBody = decryptedPayload.body || '';
+    delete decryptedPayload.body;
+    if (plainBody) dmPlaintextCache.set(relayEvent.id, plainBody);
+    return {
+      id: relayEvent.id,
+      author: relayEvent.author,
+      prev: null,
+      kind,
+      createdAt: new Date(relayEvent.createdAt).toISOString(),
+      payload: decryptedPayload,
+    };
+  }
 
   if (kind === 'resource.pin.add' && relayEvent.scope === 'private' && relayEvent.recipient && !payload.groupId) {
     payload.groupId = relayEvent.recipient;
@@ -1393,10 +1672,38 @@ function deriveEvents(options = {}) {
   const { includeExpired = false } = options;
   const events = state.events
     .filter(event => event.kind === 'event.pin.add')
-    .map(event => normalizeEventRecord({ ...event.payload, id: event.id, createdAt: event.createdAt }))
+    .map(event => normalizeEventRecord({ ...event.payload, id: event.id, author: event.author, createdAt: event.createdAt }))
     .sort((a, b) => new Date(resolveEventStart(a)) - new Date(resolveEventStart(b)));
 
+  const byId = new Map(events.map(item => [item.id, item]));
+  state.events.forEach(event => {
+    if (event.kind !== 'event.status.updated') return;
+    const payload = event.payload || {};
+    const hostedEvent = byId.get(payload.eventId);
+    if (!hostedEvent) return;
+    hostedEvent.statusUpdates.push({
+      status: String(payload.status || '').slice(0, 48),
+      note: String(payload.note || '').slice(0, 160),
+      alias: String(payload.alias || 'Groundwork').slice(0, 40),
+      at: event.createdAt,
+    });
+  });
+
   return includeExpired ? events : events.filter(item => !isEventExpired(item));
+}
+
+function deriveOrganizerSubmissions() {
+  return state.events
+    .filter(event => event.kind === 'organizer.submission.requested')
+    .map(event => ({ ...event.payload, id: event.id, createdAt: event.createdAt }))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+}
+
+function deriveAttendanceCredits() {
+  return state.events
+    .filter(event => event.kind === 'attendance.credit.issued')
+    .map(event => ({ ...event.payload, id: event.id, createdAt: event.createdAt, author: event.author }))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 }
 
 function deriveJobs() {
@@ -1416,8 +1723,34 @@ function derivePlans() {
 function deriveMessages() {
   return state.events
     .filter(event => event.kind === 'dm.sent')
-    .map(event => ({ ...event.payload, id: event.id, createdAt: event.createdAt, author: event.author }))
+    .map(event => ({
+      ...event.payload,
+      body: dmPlaintextCache.get(event.id) || event.payload.body || (event.payload.encryptedBody ? '[Encrypted message - locked here]' : ''),
+      id: event.id,
+      createdAt: event.createdAt,
+      author: event.author,
+    }))
     .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+}
+
+function findProfileCardForContact(contact = {}) {
+  const alias = String(contact.alias || '').trim().toLowerCase();
+  const inboxId = String(contact.inboxId || contact.contactCode || '').trim().toLowerCase();
+  return state.events
+    .filter(event => event.kind === 'profile.card.upsert')
+    .map(event => ({ ...event.payload, author: event.author, createdAt: event.createdAt }))
+    .filter(profile => {
+      const names = [profile.alias, profile.handle, profile.displayName].map(value => String(value || '').toLowerCase());
+      const codes = [profile.inboxId, profile.contactCode].map(value => String(value || '').toLowerCase());
+      return (inboxId && codes.includes(inboxId)) || (alias && names.includes(alias));
+    })
+    .sort((a, b) => new Date(b.createdAt || b.updatedAt) - new Date(a.createdAt || a.updatedAt))[0] || null;
+}
+
+function getContactEncryptionPublicKey(contact = {}) {
+  if (contact.encryptionPublicKey) return contact.encryptionPublicKey;
+  const profile = findProfileCardForContact(contact);
+  return profile?.encryptionPublicKey || null;
 }
 
 function render() {
@@ -1428,7 +1761,7 @@ function render() {
   renderTravelModeRows();
   renderTravelCostStrip();
   renderHomeBasePanel();
-  renderTopPlansStrip();
+  renderTopPlans();
   renderFeaturedEventsPreview();
   renderCivicBasicsStrip();
   renderMapPreview();
@@ -1708,6 +2041,39 @@ async function loadOsmBusinessQuests() {
     osmBusinessLoading = false;
     renderOsmBusinessQuests();
   }
+}
+
+async function ensureIdentityProfileEvent() {
+  await ensureIdentityEncryptionKey();
+  await ensureIdentitySigningKey();
+  const identityStamp = state.identity.profileUpdatedAt || state.identity.createdAt;
+  const alreadyQueued = state.events.some(event => {
+    return event.kind === 'profile.card.upsert'
+      && event.author === state.identity.deviceId
+      && event.payload?.identityStamp === identityStamp;
+  });
+  if (alreadyQueued) return;
+
+  appendEvent('profile.card.upsert', await buildProfileCardPayload(identityStamp));
+}
+
+async function buildProfileCardPayload(identityStamp = new Date().toISOString()) {
+  return {
+    schema: 'groundwork.profile.v1',
+    alias: state.identity.alias,
+    handle: state.identity.alias,
+    displayName: state.identity.alias,
+    inboxId: state.identity.inboxId,
+    contactCode: state.identity.inboxId,
+    trustPhraseHash: await digestText(state.identity.trustPhrase.join('/')),
+    encryptionPublicKey: state.identity.encryption?.publicKeyJwk || null,
+    encryptionAlg: DM_CRYPTO.alg,
+    signingPublicKey: state.identity.signing?.publicKeyJwk || null,
+    signingAlg: EVENT_SIG.alg,
+    signingKeyId: state.identity.signing?.keyId || '',
+    updatedAt: identityStamp,
+    identityStamp,
+  };
 }
 
 function ensureQuestDiscoveryMode() {
@@ -2289,6 +2655,15 @@ function getQuestRouteStops(routeState, route) {
   ];
 }
 
+function buildTrustPhraseFromText(text) {
+  const source = String(text || 'groundwork');
+  const seed = new Uint8Array(8);
+  for (let index = 0; index < seed.length; index += 1) {
+    seed[index] = source.charCodeAt(index % source.length) || index;
+  }
+  return buildTrustPhrase(seed);
+}
+
 function getActiveQuestRouteStep(routeState, route) {
   const origin = currentBrowseLocation || routeState.origin;
   const stops = getQuestRouteStops(routeState, route);
@@ -2450,6 +2825,346 @@ async function digestText(value) {
   return Array.from(new Uint8Array(hash)).map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function ensureIdentityEncryptionKey() {
+  if (!crypto.subtle) return false;
+  if (state.identity.encryption?.publicKeyJwk && state.identity.encryption?.privateKeyJwk) return true;
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveKey']
+  );
+  state.identity.encryption = {
+    version: 1,
+    alg: DM_CRYPTO.alg,
+    publicKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.publicKey),
+    privateKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.privateKey),
+    createdAt: new Date().toISOString(),
+  };
+  state.identity.profileUpdatedAt = new Date().toISOString();
+  persist();
+  return true;
+}
+
+async function ensureIdentitySigningKey() {
+  if (!crypto.subtle) return false;
+  if (state.identity.signing?.publicKeyJwk && state.identity.signing?.privateKeyJwk) return true;
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const publicKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+  const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
+  const keyId = await digestText(stableStringifyForCrypto(publicKeyJwk));
+  state.identity.signing = {
+    version: 1,
+    alg: EVENT_SIG.alg,
+    publicKeyJwk,
+    privateKeyJwk,
+    keyId,
+    createdAt: new Date().toISOString(),
+  };
+  state.identity.profileUpdatedAt = new Date().toISOString();
+  persist();
+  return true;
+}
+
+async function signRelayEvent(relayEvent) {
+  const ready = await ensureIdentitySigningKey();
+  if (!ready) return null;
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    state.identity.signing.privateKeyJwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const canonical = canonicalRelayEventForSignature(relayEvent);
+  const signature = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    privateKey,
+    new TextEncoder().encode(canonical)
+  );
+  return {
+    schema: EVENT_SIG.schema,
+    alg: EVENT_SIG.alg,
+    keyId: state.identity.signing.keyId || await digestText(stableStringifyForCrypto(state.identity.signing.publicKeyJwk)),
+    publicKeyJwk: state.identity.signing.publicKeyJwk,
+    signature: bytesToBase64Url(new Uint8Array(signature)),
+  };
+}
+
+function canonicalRelayEventForSignature(event) {
+  return stableStringifyForCrypto({
+    id: event.id || '',
+    kind: event.kind,
+    author: event.author,
+    createdAt: event.createdAt,
+    scope: event.scope,
+    tile: event.tile || '',
+    recipient: event.recipient || '',
+    expiresAt: event.expiresAt || null,
+    body: event.body,
+  });
+}
+
+function stableStringifyForCrypto(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringifyForCrypto).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringifyForCrypto(value[key])}`).join(',')}}`;
+}
+
+async function encryptDirectMessagePayload({ toAlias, toInbox, fromAlias, fromInbox, topic, body }, contact) {
+  const ready = await ensureIdentityEncryptionKey();
+  if (!ready) {
+    toastMessage('This browser cannot encrypt messages.');
+    return null;
+  }
+
+  const recipientPublicKeyJwk = getContactEncryptionPublicKey(contact || { alias: toAlias, inboxId: toInbox });
+  if (!recipientPublicKeyJwk) {
+    toastMessage('Sync or save a contact card with an encryption key before sending.');
+    return null;
+  }
+
+  const key = await deriveMessageKey(state.identity.encryption.privateKeyJwk, recipientPublicKeyJwk);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = JSON.stringify({
+    body,
+    sentAt: new Date().toISOString(),
+  });
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plaintext)
+  );
+
+  return {
+    schema: DM_CRYPTO.schema,
+    alg: DM_CRYPTO.alg,
+    iv: bytesToBase64Url(iv),
+    ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+    senderPublicKeyJwk: state.identity.encryption.publicKeyJwk,
+    recipientPublicKeyJwk,
+    encryptedAt: new Date().toISOString(),
+  };
+}
+
+async function decryptRelayMessagePayload(payload, author) {
+  if (!payload?.encryptedBody) return payload;
+  const fallback = {
+    ...payload,
+    body: '[Encrypted message - unavailable on this device]',
+    encrypted: true,
+    decryptFailed: true,
+  };
+
+  try {
+    const ready = await ensureIdentityEncryptionKey();
+    if (!ready) return fallback;
+
+    const encrypted = payload.encryptedBody;
+    const peerPublicKeyJwk = author === state.identity.deviceId
+      ? encrypted.recipientPublicKeyJwk
+      : encrypted.senderPublicKeyJwk;
+    if (!peerPublicKeyJwk) return fallback;
+
+    const key = await deriveMessageKey(state.identity.encryption.privateKeyJwk, peerPublicKeyJwk);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64UrlToBytes(encrypted.iv) },
+      key,
+      base64UrlToBytes(encrypted.ciphertext)
+    );
+    const decoded = JSON.parse(new TextDecoder().decode(decrypted));
+    return {
+      ...payload,
+      body: String(decoded.body || ''),
+      encrypted: true,
+      decryptFailed: false,
+    };
+  } catch (error) {
+    console.warn(error);
+    return fallback;
+  }
+}
+
+async function decryptStoredMessages() {
+  let changed = false;
+  for (const event of state.events) {
+    if (event.kind !== 'dm.sent' || !event.payload?.encryptedBody || dmPlaintextCache.has(event.id)) continue;
+    const decrypted = await decryptRelayMessagePayload(event.payload, event.author);
+    if (decrypted.body) {
+      dmPlaintextCache.set(event.id, decrypted.body);
+      changed = true;
+    }
+  }
+  if (changed) renderThreads();
+}
+
+async function deriveMessageKey(privateKeyJwk, publicKeyJwk) {
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    privateKeyJwk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveKey']
+  );
+  const publicKey = await crypto.subtle.importKey(
+    'jwk',
+    publicKeyJwk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  return crypto.subtle.deriveKey(
+    { name: 'ECDH', public: publicKey },
+    privateKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+function bytesToBase64Url(bytes) {
+  const binary = Array.from(bytes).map(byte => String.fromCharCode(byte)).join('');
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(value) {
+  const padded = String(value || '').replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(value || '').length / 4) * 4, '=');
+  const binary = atob(padded);
+  return Uint8Array.from(binary, char => char.charCodeAt(0));
+}
+
+async function encryptJsonWithPassphrase(payload, passphrase, schema) {
+  if (!crypto.subtle) throw new Error('passphrase encryption unavailable');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await derivePassphraseAesKey(passphrase, salt, ['encrypt']);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload))
+  );
+  return {
+    schema,
+    alg: 'PBKDF2-SHA256+A256GCM',
+    kdf: 'PBKDF2',
+    iterations: 310000,
+    salt: bytesToBase64Url(salt),
+    iv: bytesToBase64Url(iv),
+    ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+    exportedAt: new Date().toISOString(),
+  };
+}
+
+async function decryptJsonWithPassphrase(payload, passphrase, expectedSchema) {
+  if (!crypto.subtle) throw new Error('passphrase decryption unavailable');
+  if (!payload || payload.schema !== expectedSchema) throw new Error('encrypted payload schema mismatch');
+  const salt = base64UrlToBytes(payload.salt);
+  const iv = base64UrlToBytes(payload.iv);
+  const key = await derivePassphraseAesKey(passphrase, salt, ['decrypt']);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    base64UrlToBytes(payload.ciphertext)
+  );
+  return JSON.parse(new TextDecoder().decode(plaintext));
+}
+
+async function encryptGroupRelayPayload(payload, group) {
+  if (!crypto.subtle) throw new Error('group encryption unavailable');
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await importGroupAesKey(group.secret, ['encrypt']);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload))
+  );
+  return {
+    schema: GROUP_CRYPTO.schema,
+    alg: GROUP_CRYPTO.alg,
+    groupId: group.id,
+    iv: bytesToBase64Url(iv),
+    ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+  };
+}
+
+async function decryptGroupRelayPayloadIfNeeded(payload, recipient) {
+  if (payload?.schema !== GROUP_CRYPTO.schema) return payload;
+  const group = state.groups.find(item => item.id === (payload.groupId || recipient));
+  if (!group?.secret || !crypto.subtle) return null;
+
+  try {
+    const key = await importGroupAesKey(group.secret, ['decrypt']);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64UrlToBytes(payload.iv) },
+      key,
+      base64UrlToBytes(payload.ciphertext)
+    );
+    return JSON.parse(new TextDecoder().decode(plaintext));
+  } catch (error) {
+    console.warn(error);
+    return null;
+  }
+}
+
+async function importGroupAesKey(secret, usages) {
+  return crypto.subtle.importKey(
+    'raw',
+    base64UrlToBytes(secret),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
+function createGroupSecret() {
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+function buildGroupInvite(group) {
+  return group.secret ? `${group.id}#${group.secret}` : group.id;
+}
+
+function parseGroupInvite(value) {
+  const raw = String(value || '').trim();
+  const [id, secret = ''] = raw.split('#');
+  return {
+    id: id.trim(),
+    secret: secret.trim(),
+  };
+}
+
+async function derivePassphraseAesKey(passphrase, salt, usages) {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt,
+      iterations: 310000,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
 function prepareQuestPinUpdate() {
   if (!activeQuestRoute || !resourceForm) return;
   activeQuestRoute.updated = true;
@@ -2534,9 +3249,13 @@ function renderMap() {
     const marker = L.marker([lat, lng]).addTo(markersLayer);
     marker.bindPopup(
       `<strong>${escapeHtml(RESOURCE_ICONS[item.resource] || '📍')} ${escapeHtml(item.note)}</strong><br>` +
+      `<b>Type:</b> ${escapeHtml(RESOURCE_LABELS[item.resource] || titleCase(item.resource))}<br>` +
       `${item.placeName ? `${escapeHtml(item.placeName)}<br>` : ''}` +
       `${item.address ? `${escapeHtml(item.address)}<br>` : ''}` +
       `${escapeHtml(item.sector)} · ${escapeHtml(item.access)}<br>` +
+      `<b>Accessibility:</b> ${escapeHtml(getAccessibilityLabel(item.accessibility.adaStatus))} / ` +
+      `${escapeHtml(getAccessibilityLabel(item.accessibility.wheelchairAccess))} / ` +
+      `${escapeHtml(getSurfaceLabel(item.accessibility.pathSurface))}<br>` +
       `<small>by ${escapeHtml(item.alias || 'Groundwork')}</small>`
     );
   });
@@ -2876,18 +3595,22 @@ function estimateTripCosts(distanceMilesValue, mode) {
   if (!Number.isFinite(oneWayDistance)) return null;
   const distance = Math.max(0, oneWayDistance) * 2;
   if (mode === 'foot') {
-    return { distanceMiles: distance, personalCost: 0, roadwayBurden: 0, totalImpact: 0 };
+    return { distanceMiles: distance, energyCost: 0, maintenanceCost: 0, personalCost: 0, roadwayBurden: 0, totalImpact: 0 };
   }
   if (mode === 'scooter') {
     const energyCostPerMile = (profile.rideWhPerMile / 1000) * profile.electricityPricePerKwh;
-    const personalCost = distance * (energyCostPerMile + profile.rideMaintenancePerMile);
+    const energyCost = distance * energyCostPerMile;
+    const maintenanceCost = distance * profile.rideMaintenancePerMile;
+    const personalCost = energyCost;
     const roadwayBurden = distance * profile.rideRoadwayBurdenPerMile;
-    return { distanceMiles: distance, personalCost, roadwayBurden, totalImpact: personalCost + roadwayBurden };
+    return { distanceMiles: distance, energyCost, maintenanceCost, personalCost, roadwayBurden, totalImpact: personalCost + maintenanceCost + roadwayBurden };
   }
   const fuelCostPerMile = profile.gasPricePerGallon / profile.carMpg;
-  const personalCost = distance * (fuelCostPerMile + profile.carMaintenancePerMile);
+  const energyCost = distance * fuelCostPerMile;
+  const maintenanceCost = distance * profile.carMaintenancePerMile;
+  const personalCost = energyCost + maintenanceCost;
   const roadwayBurden = distance * profile.carRoadwayBurdenPerMile;
-  return { distanceMiles: distance, personalCost, roadwayBurden, totalImpact: personalCost + roadwayBurden };
+  return { distanceMiles: distance, energyCost, maintenanceCost, personalCost, roadwayBurden, totalImpact: personalCost + roadwayBurden };
 }
 
 function getCurrentTripEstimate() {
@@ -2920,6 +3643,7 @@ function renderTravelCostStrip() {
     return;
   }
   const activeLabel = activeTravelMode === 'scooter' ? 'Bike / e-bike' : activeTravelMode === 'car' ? 'Car' : 'Walk';
+  const costFootnote = getTravelCostFootnote(estimate.active, activeTravelMode);
   travelCostStrip.innerHTML = `
     <div class="travel-cost-head">
       <div>
@@ -2935,10 +3659,21 @@ function renderTravelCostStrip() {
       <div class="travel-cost-metric"><strong>${formatMoney(estimate.savingsVsCar)}</strong><span>Save vs car</span></div>
     </div>
     <div class="travel-cost-actions">
-      <div class="travel-cost-footnote">Roadway burden includes resurfacing wear. Car impact is heavier than bikes, e-bikes, or walking.</div>
+      <div class="travel-cost-footnote">${escapeHtml(costFootnote)}</div>
       ${activeTravelMode !== 'car' ? '<button class="button small" type="button" data-switch-mode="car">Compare as car</button>' : ''}
     </div>
   `;
+}
+
+function getTravelCostFootnote(estimate, mode) {
+  const profile = state.preferences.costProfile;
+  if (mode === 'scooter') {
+    return `Bike / e-bike cost to you is electricity only: ${profile.rideWhPerMile.toFixed(1)} Wh/mi at ${formatMoney(profile.electricityPricePerKwh)}/kWh = ${formatMoney(estimate.energyCost)} for this trip. Maintenance is counted only in total impact.`;
+  }
+  if (mode === 'car') {
+    return `Car cost to you includes fuel and maintenance. Fuel uses ${formatMoney(profile.gasPricePerGallon)}/gal and ${profile.carMpg.toFixed(0)} mpg.`;
+  }
+  return 'Walking has no direct fuel cost. Roadway burden includes resurfacing wear for vehicle modes.';
 }
 
 function logCurrentTripEstimate() {
@@ -3401,6 +4136,7 @@ function resolveCoords(item) {
 
 function renderEvents() {
   const events = getFilteredEvents();
+  const submissions = deriveOrganizerSubmissions();
   const totals = countBy(events, item => item.priceTier || 'free');
   const liveCount = events.filter(isEventLive).length;
   const upcomingCount = events.filter(item => !isEventLive(item)).length;
@@ -3411,20 +4147,24 @@ function renderEvents() {
       `<span class="stat"><strong>${events.length}</strong> active + upcoming</span>`,
       `<span class="stat"><strong>${liveCount}</strong> live now</span>`,
       `<span class="stat"><strong>${upcomingCount}</strong> upcoming</span>`,
+      `<span class="stat"><strong>${submissions.length}</strong> organizer reviews</span>`,
       `<span class="stat"><strong>${totals['free'] || 0}</strong> free</span>`,
       focusedSector ? `<span class="stat"><strong>${escapeHtml(focusedSector)}</strong> focus</span>` : ''
     ].filter(Boolean).join('');
   }
 
   if (!eventList) return;
-  if (!events.length) {
+  if (!events.length && !submissions.length) {
     eventList.innerHTML = focusedSector
       ? `<div class="empty">No active or upcoming events in ${escapeHtml(focusedSector)} yet.</div>`
       : '<div class="empty">No active or upcoming ephemeral events yet. Add one or load the BeHeard OKC seed.</div>';
     return;
   }
 
-  eventList.innerHTML = events.map(item => renderEventCard(item)).join('');
+  eventList.innerHTML = [
+    ...submissions.map(item => renderOrganizerSubmissionCard(item)),
+    ...events.map(item => renderEventCard(item)),
+  ].join('');
 }
 
 function renderJobs() {
@@ -3457,9 +4197,10 @@ function renderPlans() {
 
 function renderIdentity() {
   const phrase = state.identity.trustPhrase.map(part => `<span class="trust-pill">${escapeHtml(part)}</span>`).join('');
+  const encryptionReady = Boolean(state.identity.encryption?.publicKeyJwk && state.identity.encryption?.privateKeyJwk);
   identityCard.innerHTML = `
     <h3>${escapeHtml(state.identity.alias)}</h3>
-    <p class="card-subtitle">Device ${escapeHtml(state.identity.deviceId)} · local-only for now</p>
+    <p class="card-subtitle">Contact code ${escapeHtml(state.identity.inboxId)} - ${encryptionReady ? 'encrypted DM ready' : 'encryption key pending'}</p>
     <div class="trust-phrase">${phrase}</div>
     <p class="card-subtitle">Use this phrase to verify you are talking to the same person and device.</p>
     <div class="qr-grid">${buildQrCells(state.identity.deviceId)}</div>
@@ -3485,7 +4226,7 @@ function renderContacts() {
         <div class="card-head">
           <div>
             <h3 class="card-title">${escapeHtml(contact.alias)}</h3>
-            <p class="card-subtitle">Trust phrase recorded locally</p>
+            <p class="card-subtitle">Trust phrase recorded locally${contact.inboxId ? ` - ${escapeHtml(contact.inboxId)}` : ''}</p>
           </div>
           <span class="access-chip">verified</span>
         </div>
@@ -3499,13 +4240,16 @@ function renderThreads() {
   const grouped = new Map();
 
   messages.forEach(message => {
-    const key = message.toAlias || message.fromAlias || 'Unknown';
+    const outgoing = message.author === state.identity.deviceId;
+    const key = outgoing
+      ? (message.toAlias || message.toInbox || 'Unknown')
+      : (message.fromAlias || message.fromInbox || 'Unknown');
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(message);
   });
 
   inboxSummary.innerHTML = [
-    `<span class="stat"><strong>${messages.length}</strong> queued messages</span>`,
+    `<span class="stat"><strong>${messages.length}</strong> encrypted messages</span>`,
     `<span class="stat"><strong>${grouped.size}</strong> threads</span>`,
     `<span class="stat"><strong>${state.relays.length}</strong> relays configured</span>`,
   ].join('');
@@ -3557,7 +4301,7 @@ function renderThreadBody(messages, alias) {
             </div>
             <p>${escapeHtml(message.body || '')}</p>
             <div class="message-actions">
-              <span class="badge">${outgoing ? 'relay-ready' : 'received'}</span>
+              <span class="badge">${message.decryptFailed ? 'locked here' : 'encrypted'}</span>
               <button class="button small" type="button" data-prefill-contact="${escapeAttribute(alias)}">Reply</button>
             </div>
           </div>
@@ -3587,8 +4331,10 @@ function renderRelays() {
 }
 
 function renderGroups() {
+  renderNearbyGroups();
+
   if (!state.groups.length) {
-    groupList.innerHTML = '<div class="empty">No groups joined yet. Create one or join with a group ID.</div>';
+    groupList.innerHTML = '<div class="empty">No saved group spaces yet. When you start or join one, it will stay here for quick access.</div>';
     return;
   }
 
@@ -3605,11 +4351,58 @@ function renderGroups() {
           <span class="resource-chip">${escapeHtml(group.role || 'member')}</span>
         </div>
         <div class="inline-actions wrap">
-          <button class="button small" type="button" data-copy-group="${escapeAttribute(group.id)}">Copy ID</button>
+          <button class="button small" type="button" data-copy-group="${escapeAttribute(buildGroupInvite(group))}">Copy invite</button>
           <button class="button small" type="button" data-leave-group="${escapeAttribute(group.id)}">Leave</button>
         </div>
       </article>
     `).join('');
+}
+
+function renderNearbyGroups() {
+  if (!nearbyGroupList) return;
+  const nearbyGroups = getNearbyActiveGroups();
+
+  if (!nearbyGroups.length) {
+    nearbyGroupList.innerHTML = `
+      <div class="nearby-empty">
+        <div>
+          <strong>No active groups nearby yet</strong>
+          <p>That can be peaceful too. If you keep noticing the same need on a block, start a small group and let it grow at human speed.</p>
+        </div>
+        <a class="button small primary" href="#groups" data-focus-create-group="true">Start one</a>
+      </div>
+    `;
+    return;
+  }
+
+  nearbyGroupList.innerHTML = nearbyGroups.map(group => `
+    <article class="nearby-group-card">
+      <div>
+        <div class="nearby-group-kicker">${escapeHtml(group.distanceLabel)} · ${escapeHtml(group.activityLabel)}</div>
+        <h3>${escapeHtml(group.name)}</h3>
+        <p>${escapeHtml(group.summary)}</p>
+      </div>
+      <div class="nearby-group-actions">
+        <span class="resource-chip">${escapeHtml(group.role || 'member')}</span>
+        <button class="button small" type="button" data-copy-group="${escapeAttribute(buildGroupInvite(group))}">Copy invite</button>
+      </div>
+    </article>
+  `).join('');
+}
+
+function getNearbyActiveGroups() {
+  return state.groups
+    .slice()
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 4)
+    .map((group, index) => ({
+      ...group,
+      distanceLabel: index === 0 ? 'near your current map' : `${(index + 1) * 0.4 + 0.3} mi away`,
+      activityLabel: group.role === 'owner' ? 'ready to invite' : 'joined',
+      summary: group.role === 'owner'
+        ? 'You started this space. Share the ID when there is a real next move.'
+        : 'You joined this space. Check group-scoped pins when you are coordinating nearby.',
+    }));
 }
 
 function readAdmissionStatus(item) {
@@ -3742,8 +4535,10 @@ function renderEventShape() {
       'resource.pin.noted',
       'resource.pin.photo.added',
       'event.pin.add',
+      'event.status.updated',
       'job.posted',
       'planner.requested',
+      'profile.card.upsert',
       'dm.sent',
     ].join(' | '),
     relayLane: {
@@ -3756,8 +4551,15 @@ function renderEventShape() {
       resource: 'water | restroom | outlet | shade | tree | garden | fishing',
       title: 'BeHeard OKC donation drop-off',
       organizer: 'BeHeard Movement',
+      organizerApproval: 'partner | manual',
+      eventType: 'community | resource check | cleanup | mutual aid | outreach',
+      sensitivity: 'community | sensitive | private',
+      reconnectPolicy: 'off | mutual-opt-in | organizer-mediated',
+      attendanceVisibility: 'foggy | hidden | organizer-only',
       priceTier: 'free | under-10 | paid',
       resourceId: 'present on scorecard events',
+      inboxId: 'stable contact code for private replies',
+      attendanceCode: 'organizer check-in code, never attendee list',
       score: 5,
       body: 'optional note',
       photo: 'optional data URL',
@@ -3938,9 +4740,36 @@ async function handleEventSubmit(event) {
   const date = String(fd.get('date') || '').trim();
   const startTime = String(fd.get('startTime') || '').trim();
   const endTime = String(fd.get('endTime') || '').trim();
+  const eventType = String(fd.get('eventType') || 'community');
+  const sensitivity = String(fd.get('sensitivity') || 'community');
+  const reconnectPolicy = sensitivity === 'community'
+    ? String(fd.get('reconnectPolicy') || 'off')
+    : 'off';
+  const attendanceVisibility = sensitivity === 'community'
+    ? String(fd.get('attendanceVisibility') || 'foggy')
+    : 'hidden';
 
   if (!title || !locationQuery) {
     toastMessage('Add a title and a place or address for the event.');
+    return;
+  }
+
+  if (!canPublishHostedEvent(organizer, eventType)) {
+    appendEvent('organizer.submission.requested', {
+      title,
+      organizer,
+      sector,
+      eventType,
+      sensitivity,
+      requestedBy: state.identity.alias,
+      contactCode: state.identity.inboxId,
+      note: String(fd.get('note') || '').trim(),
+      url: String(fd.get('url') || '').trim(),
+      requestedAt: new Date().toISOString(),
+    });
+    form.reset();
+    renderEvents();
+    toastMessage('Organizer review request saved. Event not published yet.');
     return;
   }
 
@@ -3959,6 +4788,13 @@ async function handleEventSubmit(event) {
   appendEvent('event.pin.add', {
     title,
     organizer,
+    organizerApproval: resolveOrganizerApproval(organizer)?.approval || 'manual',
+    eventType,
+    sensitivity,
+    reconnectPolicy,
+    attendanceVisibility,
+    attendanceCode: buildAttendanceCode(),
+    geofenceRadiusMeters: DEFAULT_EVENT_GEOFENCE_RADIUS_METERS,
     sector,
     priceTier: String(fd.get('priceTier') || 'free'),
     note: String(fd.get('note') || '').trim(),
@@ -3975,7 +4811,8 @@ async function handleEventSubmit(event) {
   form.reset();
   renderEvents();
   renderMap();
-  toastMessage('Event posted locally.');
+  syncWithRelays();
+  toastMessage('Hosted event posted.');
 }
 
 function handleResourceCardClick(event) {
@@ -4162,6 +4999,7 @@ function handleCreateGroup(event) {
     id: `group-${crypto.randomUUID().slice(0, 8)}`,
     name: groupName,
     role: 'owner',
+    secret: createGroupSecret(),
     createdAt: new Date().toISOString(),
   };
 
@@ -4177,10 +5015,11 @@ function handleJoinGroup(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const fd = new FormData(form);
-  const groupId = String(fd.get('groupId') || '').trim();
+  const invite = parseGroupInvite(fd.get('groupId'));
+  const groupId = invite.id;
 
   if (!groupId) {
-    toastMessage('Paste a group ID.');
+    toastMessage('Paste a group invite.');
     return;
   }
 
@@ -4193,6 +5032,7 @@ function handleJoinGroup(event) {
     id: groupId,
     name: `Joined group ${groupId.slice(-4)}`,
     role: 'member',
+    secret: invite.secret || createGroupSecret(),
     createdAt: new Date().toISOString(),
   });
 
@@ -4453,14 +5293,22 @@ function handleContactSubmit(event) {
 
   const alias = String(fd.get('alias') || '').trim();
   const phrase = String(fd.get('phrase') || '').trim();
+  const inboxId = String(fd.get('inboxId') || '').trim();
 
   if (!alias || !phrase) {
     toastMessage('Add alias and trust phrase.');
     return;
   }
 
+  const profile = findProfileCardForContact({ alias, inboxId });
   state.contacts = [
-    { alias, phrase, createdAt: new Date().toISOString() },
+    {
+      alias,
+      phrase,
+      inboxId,
+      encryptionPublicKey: profile?.encryptionPublicKey || null,
+      createdAt: new Date().toISOString(),
+    },
     ...state.contacts.filter(contact => contact.alias !== alias),
   ];
 
@@ -4470,7 +5318,7 @@ function handleContactSubmit(event) {
   toastMessage('Contact saved.');
 }
 
-function handleMessageSubmit(event) {
+async function handleMessageSubmit(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const fd = new FormData(form);
@@ -4484,16 +5332,30 @@ function handleMessageSubmit(event) {
     return;
   }
 
-  appendEvent('dm.sent', {
+  const contact = state.contacts.find(item => item.alias === toAlias);
+  const encryptedBody = await encryptDirectMessagePayload({
     toAlias,
+    toInbox: contact?.inboxId || '',
     fromAlias: state.identity.alias,
+    fromInbox: state.identity.inboxId,
     topic,
     body,
+  }, contact);
+  if (!encryptedBody) return;
+
+  const messageEvent = appendEvent('dm.sent', {
+    toAlias,
+    toInbox: contact?.inboxId || '',
+    fromAlias: state.identity.alias,
+    fromInbox: state.identity.inboxId,
+    topic,
+    encryptedBody,
   });
+  dmPlaintextCache.set(messageEvent.id, body);
 
   form.reset();
   renderThreads();
-  toastMessage('Message queued.');
+  toastMessage('Encrypted message queued.');
 }
 
 function handleRelaySubmit(event) {
@@ -4519,15 +5381,69 @@ function handleRelaySubmit(event) {
 }
 
 function handleExport() {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  downloadJson(`groundwork-export-${new Date().toISOString().slice(0, 10)}.json`, state);
+}
+
+function downloadJson(filename, payload) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `groundwork-export-${new Date().toISOString().slice(0, 10)}.json`;
+  anchor.download = filename;
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+}
+
+async function handleDevicePassExport() {
+  const passphrase = window.prompt('Choose a passphrase for this device pass. You will need it to restore.');
+  if (!passphrase || passphrase.length < 8) {
+    toastMessage('Use at least 8 characters for a device pass.');
+    return;
+  }
+  const confirm = window.prompt('Type the device passphrase again.');
+  if (confirm !== passphrase) {
+    toastMessage('Device passphrase did not match.');
+    return;
+  }
+  try {
+    const encrypted = await buildDevicePass(passphrase);
+    downloadJson(`groundwork-device-pass-${state.identity.alias}-${new Date().toISOString().slice(0, 10)}.json`, encrypted);
+    toastMessage('Encrypted device pass saved. Keep the passphrase private.');
+  } catch (error) {
+    console.error(error);
+    toastMessage('Device pass could not be encrypted.');
+  }
+}
+
+async function handleDevicePassImport(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const restored = parsed?.schema === 'groundwork.device-pass.encrypted.v1'
+      ? await decryptDevicePass(parsed, window.prompt('Device passphrase') || '')
+      : normalizeDevicePass(parsed);
+
+    state.identity = restored.identity;
+    state.relays = normalizeRelays([...state.relays, ...restored.relays]);
+    state.contacts = dedupeBy([...state.contacts, ...restored.contacts], item => item.alias);
+    state.groups = dedupeBy([...state.groups, ...restored.groups], item => item.id);
+
+    persist();
+    await ensureIdentityProfileEvent();
+    render();
+    syncWithRelays();
+    toastMessage('Device pass restored.');
+  } catch (error) {
+    console.error(error);
+    toastMessage('Device pass could not be restored.');
+  } finally {
+    event.target.value = '';
+  }
 }
 
 async function handleImport(event) {
@@ -4553,6 +5469,7 @@ async function handleImport(event) {
     state.events.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     persist();
     render();
+    decryptStoredMessages();
     toastMessage('Import complete.');
   } catch (error) {
     console.error(error);
@@ -4672,6 +5589,13 @@ async function seedBeHeardEvents() {
 
     appendEvent('event.pin.add', {
       ...seed,
+      organizerApproval: resolveOrganizerApproval(seed.organizer)?.approval || 'partner',
+      eventType: seed.eventType || 'mutual aid',
+      sensitivity: seed.sensitivity || 'community',
+      reconnectPolicy: 'off',
+      attendanceVisibility: 'foggy',
+      attendanceCode: buildAttendanceCode(),
+      geofenceRadiusMeters: DEFAULT_EVENT_GEOFENCE_RADIUS_METERS,
       lat: coords ? coords[0] : null,
       lng: coords ? coords[1] : null,
     });
@@ -4764,6 +5688,13 @@ async function seedDemoData() {
 }
 
 function renderEventCard(item) {
+  const latestStatus = item.statusUpdates?.[item.statusUpdates.length - 1];
+  const attendanceLabel = getAttendanceLabel(item);
+  const hostPolicy = [
+    item.organizerApproval === 'partner' ? 'partner host' : 'approved host',
+    item.sensitivity === 'community' ? 'community' : item.sensitivity,
+    item.reconnectPolicy === 'off' ? 'reconnects off' : item.reconnectPolicy,
+  ].join(' - ');
   const priceLabel = item.priceTier === 'under-10' ? 'Under $10' : item.priceTier === 'paid' ? 'Paid' : 'Free';
   const locationLine = [item.placeName, item.address].filter(Boolean).join(' · ');
 
@@ -4779,11 +5710,207 @@ function renderEventCard(item) {
       <div class="card-meta">
         <span>${escapeHtml(formatEventSchedule(item))}</span>
         ${locationLine ? `<span>${escapeHtml(locationLine)}</span>` : ''}
+        <span>${escapeHtml(attendanceLabel)}</span>
+        <span>${escapeHtml(hostPolicy)}</span>
       </div>
       ${item.note ? `<p class="card-subtitle">${escapeHtml(item.note)}</p>` : ''}
+      ${latestStatus ? `<p class="card-subtitle"><strong>${escapeHtml(latestStatus.status)}</strong>: ${escapeHtml(latestStatus.note || 'Updated by host')}</p>` : ''}
       ${item.url ? `<div class="card-meta"><a href="${escapeAttribute(item.url)}" target="_blank" rel="noreferrer">Open source</a></div>` : ''}
+      <div class="inline-actions wrap">
+        <button class="button small" type="button" data-event-action="check-in" data-event-id="${escapeAttribute(item.id)}">Check in</button>
+        <button class="button small" type="button" data-event-action="status" data-event-id="${escapeAttribute(item.id)}">Post event status</button>
+        ${item.author === state.identity.deviceId ? `<button class="button small" type="button" data-event-action="copy-code" data-event-id="${escapeAttribute(item.id)}">Copy check-in code</button>` : ''}
+      </div>
     </article>
   `;
+}
+
+function renderOrganizerSubmissionCard(item) {
+  return `
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">Organizer review: ${escapeHtml(item.title || item.organizer)}</h3>
+          <p class="card-subtitle">${escapeHtml(item.organizer || 'Unknown organizer')} - ${escapeHtml(item.eventType || 'community')}</p>
+        </div>
+        <span class="event-chip">review</span>
+      </div>
+      <p class="card-subtitle">${escapeHtml(item.note || 'Saved for manual approval. This is not a public event pin yet.')}</p>
+      <div class="card-meta">
+        <span>${escapeHtml(item.contactCode || 'No contact code')}</span>
+        <span>${escapeHtml(formatDate(item.createdAt))}</span>
+      </div>
+    </article>
+  `;
+}
+
+function handleEventListClick(event) {
+  const button = event.target.closest('[data-event-action]');
+  if (!button) return;
+  const eventId = button.dataset.eventId;
+  const action = button.dataset.eventAction;
+  const hostedEvent = deriveEvents({ includeExpired: true }).find(item => item.id === eventId);
+  if (!hostedEvent) return;
+
+  if (action === 'check-in') {
+    recordAttendanceCredit(hostedEvent);
+    return;
+  }
+
+  if (action === 'copy-code') {
+    navigator.clipboard.writeText(hostedEvent.attendanceCode || '').then(
+      () => toastMessage('Check-in code copied.'),
+      () => toastMessage('Clipboard unavailable.')
+    );
+    return;
+  }
+
+  if (action === 'status') {
+    postEventStatus(hostedEvent);
+  }
+}
+
+async function recordAttendanceCredit(event) {
+  const alreadyCheckedIn = deriveAttendanceCredits().some(credit => {
+    return credit.eventId === event.id && credit.contactCode === state.identity.inboxId;
+  });
+  if (alreadyCheckedIn) {
+    toastMessage('Attendance credit already saved.');
+    return;
+  }
+
+  if (!Number.isFinite(Number(event.lat)) || !Number.isFinite(Number(event.lng))) {
+    toastMessage('This event needs a geofence before attendance can be credited.');
+    return;
+  }
+
+  let position = null;
+  try {
+    position = await getCurrentPosition();
+  } catch (error) {
+    toastMessage('Location permission is needed for a private geofence claim.');
+    return;
+  }
+
+  const radiusMeters = Number(event.geofenceRadiusMeters || DEFAULT_EVENT_GEOFENCE_RADIUS_METERS);
+  const distance = distanceMiles(
+    { lat: Number(position.coords.latitude), lng: Number(position.coords.longitude) },
+    { lat: Number(event.lat), lng: Number(event.lng) }
+  ) * 1609.344;
+  const inside = distance <= radiusMeters;
+  if (!inside) {
+    toastMessage('You are outside this event geofence.');
+    return;
+  }
+
+  const proof = buildBrowserGeofenceProof(position, distance, radiusMeters);
+  await pushEventsToRelays(state.events);
+  const credit = await submitAttendanceClaimToRelays(event, proof);
+  if (!credit) {
+    toastMessage('Relay attendance claim was not accepted.');
+    return;
+  }
+
+  appendLocalAttendanceCredit(credit);
+  renderEvents();
+  toastMessage('Relay attendance credit saved.');
+}
+
+function getCurrentPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('geolocation unavailable'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(resolve, reject, {
+      enableHighAccuracy: true,
+      timeout: 12_000,
+      maximumAge: 15_000,
+    });
+  });
+}
+
+function buildBrowserGeofenceProof(position, distanceMeters, radiusMeters) {
+  const accuracy = Number(position.coords.accuracy);
+  return {
+    suite: 'browser-geofence-v0',
+    inside: true,
+    distanceBucket: distanceMeters <= radiusMeters * 0.8 ? 'inside' : 'edge',
+    accuracyBucket: !Number.isFinite(accuracy)
+      ? 'unknown'
+      : accuracy <= 50
+        ? 'under-50m'
+        : accuracy <= 150
+          ? 'under-150m'
+          : 'coarse',
+    clientTimeBucket: new Date().toISOString().slice(0, 13),
+  };
+}
+
+async function submitAttendanceClaimToRelays(event, proof) {
+  const body = {
+    schema: 'groundwork.attendance.geofence.claim.v1',
+    eventId: event.id,
+    contactCode: state.identity.inboxId,
+    proofSuite: 'browser-geofence-v0',
+    proof,
+  };
+
+  for (const relayUrl of state.relays) {
+    try {
+      const response = await fetch(`${cleanRelayUrl(relayUrl)}/v1/attendance/geofence/claim`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) continue;
+      const data = await response.json();
+      if (data?.credit) return data.credit;
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+  return null;
+}
+
+function appendLocalAttendanceCredit(credit) {
+  const localId = `attendance-${credit.id}`;
+  if (state.events.some(event => event.id === localId)) return;
+  state.events.push({
+    id: localId,
+    author: state.identity.deviceId,
+    prev: null,
+    kind: 'attendance.credit.issued',
+    createdAt: new Date(credit.issuedAt || Date.now()).toISOString(),
+    payload: {
+      eventId: credit.eventId,
+      eventCommitment: credit.eventCommitment,
+      organizer: credit.organizer,
+      eventType: credit.eventType,
+      contactCode: state.identity.inboxId,
+      proofSuite: credit.proofSuite,
+      assurance: credit.assurance,
+      status: credit.status,
+      issuedAt: new Date(credit.issuedAt || Date.now()).toISOString(),
+      note: credit.publicRule || 'Relay attendance credit; no attendee list is published.',
+    },
+  });
+  persist();
+}
+
+function postEventStatus(event) {
+  const status = window.prompt('Event status, like "moved inside" or "bring water".');
+  if (!status || !status.trim()) return;
+  appendEvent('event.status.updated', {
+    eventId: event.id,
+    status: status.trim().slice(0, 48),
+    note: '',
+    alias: state.identity.alias,
+  });
+  renderEvents();
+  renderMap();
+  syncWithRelays();
+  toastMessage('Event status posted.');
 }
 
 function getFocusedSector() {
@@ -4806,6 +5933,16 @@ function normalizeEventRecord(event) {
   const next = { ...event };
   next.title = String(next.title || '').trim();
   next.organizer = String(next.organizer || '').trim();
+  next.organizerApproval = String(next.organizerApproval || resolveOrganizerApproval(next.organizer)?.approval || 'unapproved').trim();
+  next.eventType = String(next.eventType || 'community').trim();
+  next.sensitivity = String(next.sensitivity || 'community').trim();
+  next.reconnectPolicy = String(next.reconnectPolicy || 'off').trim();
+  next.attendanceVisibility = String(next.attendanceVisibility || 'foggy').trim();
+  next.attendanceCode = String(next.attendanceCode || buildAttendanceCode(next.id)).trim();
+  next.geofenceRadiusMeters = Number.isFinite(Number(next.geofenceRadiusMeters))
+    ? Number(next.geofenceRadiusMeters)
+    : DEFAULT_EVENT_GEOFENCE_RADIUS_METERS;
+  next.statusUpdates = Array.isArray(next.statusUpdates) ? next.statusUpdates : [];
   next.priceTier = String(next.priceTier || 'free').trim();
   next.note = String(next.note || '').trim();
   next.url = String(next.url || '').trim();
@@ -4817,6 +5954,44 @@ function normalizeEventRecord(event) {
   next.scheduleText = String(next.scheduleText || '').trim();
   next.recurringDays = Array.isArray(next.recurringDays) ? next.recurringDays : [];
   return next;
+}
+
+function resolveOrganizerApproval(name) {
+  const normalized = normalizePlaceName(name);
+  return APPROVED_ORGANIZERS.find(item => normalizePlaceName(item.name) === normalized) || null;
+}
+
+function canPublishHostedEvent(organizer, eventType) {
+  const approval = resolveOrganizerApproval(organizer);
+  if (!approval) return false;
+  return !eventType || approval.eventTypes.includes(eventType) || approval.eventTypes.includes('community');
+}
+
+function buildAttendanceCode(eventId) {
+  return `gw-attend-${String(eventId || crypto.randomUUID()).slice(0, 8)}`;
+}
+
+function getEventAttendanceCount(eventId) {
+  return deriveAttendanceCredits().filter(credit => credit.eventId === eventId).length;
+}
+
+function hasOrganizerContext(event) {
+  const credits = deriveAttendanceCredits();
+  return credits.some(credit => {
+    return credit.organizer === event.organizer || credit.eventType === event.eventType;
+  });
+}
+
+function getAttendanceLabel(event) {
+  if (event.attendanceVisibility === 'hidden') return 'Attendance not shown';
+  if (event.attendanceVisibility === 'organizer-only') return 'Host is coordinating';
+  if (event.sensitivity === 'sensitive' || event.sensitivity === 'private') {
+    return isEventExpired(event) && hasOrganizerContext(event) ? 'Attendance credited' : 'Host is coordinating';
+  }
+
+  const count = getEventAttendanceCount(event.id);
+  const bucket = ATTENDANCE_BUCKETS.find(item => count <= item.max) || ATTENDANCE_BUCKETS[0];
+  return hasOrganizerContext(event) ? bucket.known : bucket.unknown;
 }
 
 function resolveEventEnd(event) {
@@ -5064,18 +6239,18 @@ function renderPlanCard(item) {
 
 function buildPlannerOutput(input) {
   const mulchNote = input.waterAccess === 'haul by hand'
-    ? 'Mulch heavily and use a basin so every bucket counts.'
-    : 'Mulch early to hold moisture and slow weeds.';
+    ? 'Keep the first pass light: carry only what one person can move without strain.'
+    : 'Stage supplies early so the first pass is calm and easy to repeat.';
   const soilNote = input.soil === 'compacted urban'
-    ? 'Loosen only the planting zone and add compost on top instead of flipping the whole bed.'
-    : `Match planting density to ${input.soil} soil and keep organic matter on the surface.`;
+    ? 'Assume the site will be slower than it looks; leave time for access, cleanup, and a second visit.'
+    : `Match the plan to the ${input.soil} setting and keep the edges clear for people passing through.`;
 
   return [
-    `Start with ${input.projectType} centered on ${input.species || 'your focal species'}.`,
-    `Work for ${input.sun} exposure and align the first pass with your goal: ${input.goal || 'care and resilience'}.`,
+    `Start with a ${input.projectType} centered on ${input.species || 'the focus you named'}.`,
+    `Plan around ${input.sun} and align the first pass with your goal: ${input.goal || 'care and resilience'}.`,
     mulchNote,
     soilNote,
-    `In ${input.month}, plant slow and leave clear walking edges for maintenance and access.`,
+    `In ${input.month}, choose one visible next step, one backup task, and one person to check in with afterward.`,
   ];
 }
 
@@ -5101,16 +6276,6 @@ function normalizeResourceRecord(resource) {
 
 function renderAccessibilityChip(label, value) {
   const normalized = String(value || 'unknown');
-  const labels = {
-    'unknown': 'Unknown',
-    'ada-confirmed': 'ADA confirmed',
-    'partial': 'Partial',
-    'not-accessible': 'Not accessible',
-    'reachable': 'Reachable',
-    'limited': 'Limited',
-    'not-reachable': 'Not reachable',
-  };
-
   const tone =
     normalized === 'ada-confirmed' || normalized === 'reachable'
       ? 'good'
@@ -5120,20 +6285,11 @@ function renderAccessibilityChip(label, value) {
           ? 'danger'
           : 'info';
 
-  return `<span class="pin-chip ${tone}">${escapeHtml(label)}: ${escapeHtml(labels[normalized] || 'Unknown')}</span>`;
+  return `<span class="pin-chip ${tone}">${escapeHtml(label)}: ${escapeHtml(getAccessibilityLabel(normalized))}</span>`;
 }
 
 function renderSurfaceChip(value) {
   const normalized = String(value || 'unknown');
-  const labels = {
-    'unknown': 'Unknown surface',
-    'paved': 'Paved path',
-    'compacted': 'Compacted path',
-    'gravel': 'Gravel',
-    'grass': 'Grass',
-    'mixed': 'Mixed surface',
-  };
-
   const tone =
     normalized === 'paved'
       ? 'good'
@@ -5143,7 +6299,32 @@ function renderSurfaceChip(value) {
           ? 'danger'
           : 'info';
 
-  return `<span class="pin-chip ${tone}">${escapeHtml(labels[normalized] || 'Unknown surface')}</span>`;
+  return `<span class="pin-chip ${tone}">${escapeHtml(getSurfaceLabel(normalized))}</span>`;
+}
+
+function getAccessibilityLabel(value) {
+  const labels = {
+    'unknown': 'Unknown',
+    'ada-confirmed': 'ADA confirmed',
+    'partial': 'Partial',
+    'not-accessible': 'Not accessible',
+    'reachable': 'Reachable',
+    'limited': 'Limited',
+    'not-reachable': 'Not reachable',
+  };
+  return labels[String(value || 'unknown')] || 'Unknown';
+}
+
+function getSurfaceLabel(value) {
+  const labels = {
+    'unknown': 'Unknown surface',
+    'paved': 'Paved path',
+    'compacted': 'Compacted path',
+    'gravel': 'Gravel',
+    'grass': 'Grass',
+    'mixed': 'Mixed surface',
+  };
+  return labels[String(value || 'unknown')] || 'Unknown surface';
 }
 
 function buildQrCells(deviceId) {

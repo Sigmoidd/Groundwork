@@ -2,12 +2,14 @@
 
 A tiny append-only relay for **Groundwork OKC**.
 
-This freezes the backend feature set to four event kinds:
+This freezes the backend feature set to five core event kinds:
 
 - `resource_pin`
+- `event_status`
 - `job_posted`
 - `dm`
 - `planting_request`
+- `profile_card`
 
 The relay is intentionally small:
 
@@ -20,8 +22,10 @@ The relay is intentionally small:
 
 ## Why this shape
 
-The client keeps the working log locally first. The relay is just a mailbox and cache.
-It does not derive global truth, it does not need Postgres, and it does not need blockchain machinery.
+The client keeps a local cache so the app works quickly, but the relay event
+log is the shared source of truth. Clients rebuild the public map, inboxes,
+contact cards, and game/social state from relay events. It does not need
+Postgres, accounts, or blockchain machinery.
 
 ## Where posts go
 
@@ -32,11 +36,13 @@ The relay keeps those lanes separate:
 | Lane | What belongs there | Write | Read | Nostr |
 | --- | --- | --- | --- | --- |
 | Public | Public resource pins, confirmations, public events, jobs, public planner requests | `POST /v1/events` with `scope: "public"` | `GET /v1/events`, `GET /v1/stream`, `GET /v1/export.ndjson` | Eligible for public mirroring |
+| Identity | Contact cards for restoring sessions and finding people by alias/contact code | `POST /v1/events` with `kind: "profile_card"` | `GET /v1/users` | Never mirrored by this relay |
 | Private | Group pins, DMs, private crew notes | `POST /v1/events` with `scope: "private"` and `recipient` | `GET /v1/inbox/:recipient` only | Never mirrored |
 | Proof | Capability tokens, attendance tokens, safety signals | `/v1/canopy/*`, `/v1/lantern/*` | Seed metadata only | Never mirrored |
 
 Plain rule: public posts are for the open map. Private posts are for a
-specific inbox. Proofs are not posts.
+specific inbox. Contact cards are for durable pseudonymous presence. Proofs are
+not posts.
 
 ## Quick start
 
@@ -115,6 +121,8 @@ Notes:
 - `sig` is stored but not cryptographically verified yet
 - Private events are not returned from `/v1/events`, even if a caller passes
   `includePrivate=true`
+- `profile_card` bodies must not contain recovery words, secrets, exact
+  location, or private organizing details
 
 ## API
 
@@ -143,6 +151,39 @@ Example:
 ```bash
 curl "http://localhost:8787/v1/events?kind=resource_pin&tile=okc:z15:35.472:-97.521"
 ```
+
+### `GET /v1/users`
+
+Returns the latest contact card per author. This is a derived view over
+`profile_card` events, not a conventional account table.
+
+```bash
+curl "http://localhost:8787/v1/users?q=cedar"
+```
+
+Everyday client language should say "contact card", "contact code", "device",
+or "recovery words". Avoid asking users to manage public/private keys directly.
+
+### `GET /v1/attendance/policy`
+
+Returns the relay's accepted and reserved attendance proof suites.
+
+V0 accepts `browser-geofence-v0`, which is privacy-preserving but spoofable and
+therefore low assurance. The API reserves `native-attested-geofence-v1` and
+`zk-geofence-v1` so a future native app can increase assurance without changing
+the product flow.
+
+### `POST /v1/attendance/geofence/claim`
+
+Accepts a relay-gated attendance claim. The static site checks the event
+geofence locally and submits a proof envelope. The relay verifies event window,
+single-use nullifier, event existence, and proof-suite policy. It does not store
+exact coordinates.
+
+### `GET /v1/attendance/credits/:contactCode`
+
+Returns credits for the requested contact code. Public event feeds never expose
+attendee lists.
 
 ### `POST /v1/events`
 

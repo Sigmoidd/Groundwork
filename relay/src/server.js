@@ -37,6 +37,7 @@ const CANOPY_FILE = path.join(DATA_DIR, 'canopy.ndjson');
 const LANTERN_FILE = path.join(DATA_DIR, 'lantern.ndjson');
 const STONES_FILE = path.join(DATA_DIR, 'stones.ndjson');
 const SAFETY_FILE = path.join(DATA_DIR, 'safety-signals.ndjson');
+const ATTENDANCE_FILE = path.join(DATA_DIR, 'attendance.ndjson');
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 262144);
 const MAX_EVENT_BODY_BYTES = Number(process.env.MAX_EVENT_BODY_BYTES || 131072);
 const SPENT_NULLIFIER_RETENTION_MS = Number(process.env.SPENT_NULLIFIER_RETENTION_MS || 30 * 24 * 60 * 60 * 1000);
@@ -44,6 +45,7 @@ const ENABLE_LEGACY_TOKENS = process.env.CANOPY_ENABLE_LEGACY_TOKENS === '1';
 const MAX_ISSUABLE_THRESHOLD = process.env.CANOPY_MAX_ISSUABLE_THRESHOLD || 'public';
 const ALLOW_ATTENDANCE_CREDIT = process.env.CANOPY_ALLOW_ATTENDANCE_CREDIT === '1';
 const ALLOW_ATTENDANCE_OCCURRENCE = process.env.CANOPY_ALLOW_ATTENDANCE_OCCURRENCE === '1';
+const REQUIRE_EVENT_SIGNATURES = process.env.RELAY_REQUIRE_EVENT_SIGNATURES !== '0';
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 const RELAY_NAME = process.env.RELAY_NAME || 'Groundwork Relay';
 const NOSTR_CONFIG = readNostrConfig(process.env);
@@ -56,6 +58,7 @@ const PUBLIC_KINDS = new Set([
   'resource_pin_updated',
   'resource_pin_removed',
   'event_pin',
+  'event_status',
   'job_posted',
   'planting_request',
   'resource.pin.add',
@@ -65,9 +68,11 @@ const PUBLIC_KINDS = new Set([
   'resource.pin.photo.added',
   'resource.pin.seeded',
   'event.pin.add',
+  'event.status.updated',
   'event.pin.expired'
 ]);
-const ALLOWED_KINDS = new Set([...PUBLIC_KINDS, 'dm']);
+const IDENTITY_KINDS = new Set(['profile_card']);
+const ALLOWED_KINDS = new Set([...PUBLIC_KINDS, ...IDENTITY_KINDS, 'dm']);
 const POST_LANES = {
   public: {
     name: 'public',
@@ -87,6 +92,15 @@ const POST_LANES = {
     nostr: 'never mirrored to Nostr',
     rule: 'Private posts require a recipient and are only returned from that recipient inbox.'
   },
+  identity: {
+    name: 'identity',
+    writeEndpoint: 'POST /v1/events',
+    readEndpoint: 'GET /v1/users',
+    streamEndpoint: '',
+    exportEndpoint: '',
+    nostr: 'never mirrored to Nostr by this relay',
+    rule: 'Contact cards are public enough for session restore and discovery, but must not contain recovery words, secrets, precise location, or private organizing detail.'
+  },
   proof: {
     name: 'proof',
     writeEndpoint: 'POST /v1/canopy/* and POST /v1/lantern/*',
@@ -103,13 +117,15 @@ const events = [];
 const byId = new Map();
 const writeCounts = new Map();
 const stones = new Map();
+const attendanceClaims = [];
+const attendanceByNullifier = new Map();
 let garden = null;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(DATA_FILE)) {
   fs.writeFileSync(DATA_FILE, '');
 }
-for (const file of [CANOPY_FILE, LANTERN_FILE, STONES_FILE, SAFETY_FILE]) {
+for (const file of [CANOPY_FILE, LANTERN_FILE, STONES_FILE, SAFETY_FILE, ATTENDANCE_FILE]) {
   if (!fs.existsSync(file)) {
     fs.writeFileSync(file, '');
   }
@@ -139,10 +155,23 @@ function canonicalForHash(event) {
     tile: event.tile || '',
     recipient: event.recipient || '',
     expiresAt: event.expiresAt || null,
-    body: event.body,
-    sig: event.sig || ''
+    body: event.body
   };
   return stableStringify(copy);
+}
+
+function canonicalForSignature(event) {
+  return stableStringify({
+    id: event.id || '',
+    kind: event.kind,
+    author: event.author,
+    createdAt: event.createdAt,
+    scope: event.scope,
+    tile: event.tile || '',
+    recipient: event.recipient || '',
+    expiresAt: event.expiresAt || null,
+    body: event.body
+  });
 }
 
 function loadEvents() {
@@ -157,6 +186,21 @@ function loadEvents() {
     }
   }
   events.sort((a, b) => a.createdAt - b.createdAt || a.receivedAt - b.receivedAt);
+}
+
+function loadAttendanceClaims() {
+  const lines = fs.readFileSync(ATTENDANCE_FILE, 'utf8').split('\n').filter(Boolean);
+  for (const line of lines) {
+    try {
+      const claim = JSON.parse(line);
+      if (!claim || !claim.id || !claim.nullifierHash) continue;
+      attendanceClaims.push(claim);
+      attendanceByNullifier.set(claim.nullifierHash, claim);
+    } catch (err) {
+      console.error('Skipping bad line in attendance.ndjson:', err.message);
+    }
+  }
+  attendanceClaims.sort((a, b) => a.issuedAt - b.issuedAt || a.receivedAt - b.receivedAt);
 }
 
 function json(res, statusCode, payload) {
@@ -218,6 +262,14 @@ function pickScope(kind, requested) {
 }
 
 function describePostLane(event) {
+  if (IDENTITY_KINDS.has(event.kind)) {
+    return {
+      lane: 'identity',
+      read: '/v1/users',
+      recipient: '',
+      nostr: false
+    };
+  }
   if (event.scope === 'private') {
     return {
       lane: 'private',
@@ -234,7 +286,7 @@ function describePostLane(event) {
   };
 }
 
-function validateEvent(input) {
+async function validateEvent(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { ok: false, error: 'event must be an object' };
   }
@@ -265,6 +317,10 @@ function validateEvent(input) {
   if (body == null) {
     return { ok: false, error: 'body is required' };
   }
+  const checkedBody = validateEventBody(kind, body);
+  if (!checkedBody.ok) {
+    return checkedBody;
+  }
   const bodyBytes = Buffer.byteLength(stableStringify(body));
   if (bodyBytes > MAX_EVENT_BODY_BYTES) {
     return { ok: false, error: `body exceeds ${MAX_EVENT_BODY_BYTES} bytes` };
@@ -277,8 +333,8 @@ function validateEvent(input) {
   if (expiresAt != null && (!Number.isFinite(expiresAt) || expiresAt <= createdAt)) {
     return { ok: false, error: 'expiresAt must be after createdAt' };
   }
-  const sig = input.sig == null ? '' : String(input.sig);
-  if (sig.length > 4096) {
+  const sig = normalizeEventSignature(input.sig);
+  if (stableStringify(sig || '').length > 8192) {
     return { ok: false, error: 'sig too large' };
   }
 
@@ -295,7 +351,126 @@ function validateEvent(input) {
   };
   const id = input.id ? String(input.id) : sha256Hex(canonicalForHash(normalized));
   normalized.id = id;
+  const signatureCheck = await validateEventSignature(normalized);
+  if (!signatureCheck.ok) {
+    return signatureCheck;
+  }
   return { ok: true, event: normalized };
+}
+
+function normalizeEventSignature(sig) {
+  if (!sig) return null;
+  if (typeof sig === 'string') {
+    try {
+      return JSON.parse(sig);
+    } catch {
+      return null;
+    }
+  }
+  return sig && typeof sig === 'object' && !Array.isArray(sig) ? sig : null;
+}
+
+async function validateEventSignature(event) {
+  if (!event.sig) {
+    return REQUIRE_EVENT_SIGNATURES
+      ? { ok: false, error: 'event signature is required' }
+      : { ok: true };
+  }
+  const sig = event.sig;
+  if (sig.schema !== 'groundwork.event.sig.v1' || sig.alg !== 'ECDSA-P-256-SHA256') {
+    return { ok: false, error: 'event signature schema is unsupported' };
+  }
+  if (!sig.publicKeyJwk || typeof sig.publicKeyJwk !== 'object') {
+    return { ok: false, error: 'event signature public key is required' };
+  }
+  const signature = base64UrlToBuffer(sig.signature);
+  if (!signature || signature.length < 64 || signature.length > 96) {
+    return { ok: false, error: 'event signature is invalid' };
+  }
+  const expectedKeyId = sha256Hex(stableStringify(sig.publicKeyJwk));
+  if (sig.keyId && sig.keyId !== expectedKeyId) {
+    return { ok: false, error: 'event signature key id mismatch' };
+  }
+  if (event.kind === 'profile_card') {
+    const bodyKey = event.body?.signingPublicKey;
+    if (!bodyKey || stableStringify(bodyKey) !== stableStringify(sig.publicKeyJwk)) {
+      return { ok: false, error: 'profile_card signing key must match event signature key' };
+    }
+  } else {
+    const knownKey = latestSigningKeyForAuthor(event.author);
+    if (knownKey && stableStringify(knownKey) !== stableStringify(sig.publicKeyJwk)) {
+      return { ok: false, error: 'event signature key does not match latest contact card' };
+    }
+  }
+
+  let keyObject = null;
+  try {
+    keyObject = crypto.createPublicKey({ key: sig.publicKeyJwk, format: 'jwk' });
+  } catch {
+    return { ok: false, error: 'event signature public key is invalid' };
+  }
+  const ok = crypto.verify(
+    'sha256',
+    Buffer.from(canonicalForSignature(event)),
+    { key: keyObject, dsaEncoding: 'ieee-p1363' },
+    signature
+  );
+  return ok ? { ok: true } : { ok: false, error: 'event signature verification failed' };
+}
+
+function base64UrlToBuffer(value) {
+  const text = String(value || '').trim();
+  if (!/^[A-Za-z0-9_-]+$/.test(text)) return null;
+  return Buffer.from(text, 'base64url');
+}
+
+function latestSigningKeyForAuthor(author) {
+  const profile = events
+    .filter((event) => event.kind === 'profile_card' && event.author === author)
+    .sort((a, b) => b.createdAt - a.createdAt || b.receivedAt - a.receivedAt)[0];
+  return profile?.body?.signingPublicKey || null;
+}
+
+function validateEventBody(kind, body) {
+  if (kind !== 'profile_card') {
+    return { ok: true };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'profile_card body must be an object' };
+  }
+  const forbidden = [
+    'secret',
+    'privateKey',
+    'private_key',
+    'recovery',
+    'recoveryWords',
+    'mnemonic',
+    'passphrase',
+    'password'
+  ];
+  const foundForbidden = findForbiddenProfileKey(body, forbidden);
+  if (foundForbidden) {
+    return { ok: false, error: `profile_card must not include ${foundForbidden}` };
+  }
+  const alias = String(body.alias || body.handle || '').trim();
+  if (!alias || alias.length > 48) {
+    return { ok: false, error: 'profile_card alias is required and must be <= 48 chars' };
+  }
+  const inboxId = String(body.inboxId || '').trim();
+  if (inboxId && inboxId.length > 128) {
+    return { ok: false, error: 'profile_card inboxId must be <= 128 chars' };
+  }
+  return { ok: true };
+}
+
+function findForbiddenProfileKey(value, forbidden) {
+  if (!value || typeof value !== 'object') return '';
+  for (const [key, child] of Object.entries(value)) {
+    if (forbidden.includes(key)) return key;
+    const nested = findForbiddenProfileKey(child, forbidden);
+    if (nested) return nested;
+  }
+  return '';
 }
 
 function appendEvent(event) {
@@ -312,6 +487,14 @@ function appendEvent(event) {
 
 function appendLine(file, value) {
   fs.appendFileSync(file, JSON.stringify({ ...value, receivedAt: Date.now() }) + '\n');
+}
+
+function appendAttendanceClaim(claim) {
+  const stored = { ...claim, receivedAt: Date.now() };
+  fs.appendFileSync(ATTENDANCE_FILE, JSON.stringify(stored) + '\n');
+  attendanceClaims.push(stored);
+  attendanceByNullifier.set(stored.nullifierHash, stored);
+  return stored;
 }
 
 function publicThreshold(value) {
@@ -440,6 +623,151 @@ function safeSignal(payload) {
   };
 }
 
+function attendanceProofPolicy() {
+  return {
+    schema: 'groundwork.attendance.policy.v1',
+    rule: 'Attendance credits are participation signals, not identity or safety guarantees.',
+    supportedSuites: [
+      {
+        suite: 'browser-geofence-v0',
+        assurance: 'low',
+        status: 'accepted',
+        verifies: ['event window', 'single-use nullifier', 'client geofence claim envelope'],
+        doesNotVerify: ['device integrity', 'real GPS source', 'unspoofed location']
+      },
+      {
+        suite: 'native-attested-geofence-v1',
+        assurance: 'medium',
+        status: 'reserved',
+        verifies: ['future native device attestation', 'event window', 'single-use nullifier']
+      },
+      {
+        suite: 'zk-geofence-v1',
+        assurance: 'high',
+        status: 'reserved',
+        verifies: ['future private inside-geofence proof', 'event window', 'single-use nullifier']
+      }
+    ],
+    publicDataRule: 'No public attendee lists, exact coordinates, or personal attendance histories.'
+  };
+}
+
+function findEventForAttendance(eventId) {
+  const id = String(eventId || '').trim();
+  if (!id) return null;
+  return events.find((event) => {
+    return event.id === id
+      && event.scope !== 'private'
+      && ['event_pin', 'event.pin.add'].includes(event.kind);
+  }) || null;
+}
+
+function eventAttendanceWindow(event) {
+  const body = event?.body || {};
+  const date = String(body.date || '').trim();
+  const startTime = String(body.startTime || '00:00').trim() || '00:00';
+  const endTime = String(body.endTime || startTime || '23:59').trim() || '23:59';
+  if (!date) {
+    return { ok: true, start: event.createdAt - 30 * 60_000, end: event.createdAt + 24 * 60 * 60_000 };
+  }
+  const start = Date.parse(`${date}T${startTime}`);
+  const end = Date.parse(`${date}T${endTime}`);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    return { ok: false, error: 'event attendance window is invalid' };
+  }
+  const normalizedEnd = end >= start ? end : start;
+  return {
+    ok: true,
+    start: start - 30 * 60_000,
+    end: normalizedEnd + 12 * 60 * 60_000
+  };
+}
+
+function validateAttendanceClaim(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, error: 'attendance claim must be an object' };
+  }
+  const event = findEventForAttendance(payload.eventId);
+  if (!event) {
+    return { ok: false, status: 404, error: 'event not found for attendance claim' };
+  }
+  const proofSuite = String(payload.proofSuite || '').trim();
+  if (proofSuite !== 'browser-geofence-v0') {
+    return { ok: false, error: 'attendance proof suite is not accepted by this relay yet' };
+  }
+  const contactCode = String(payload.contactCode || '').trim();
+  if (!contactCode || contactCode.length > 128) {
+    return { ok: false, error: 'contactCode is required and must be <= 128 chars' };
+  }
+  const proof = payload.proof && typeof payload.proof === 'object' && !Array.isArray(payload.proof)
+    ? payload.proof
+    : null;
+  if (!proof) {
+    return { ok: false, error: 'proof envelope is required' };
+  }
+  if (proof.inside !== true) {
+    return { ok: false, error: 'geofence proof must claim inside=true' };
+  }
+  const distanceBucket = String(proof.distanceBucket || '').trim();
+  if (!['inside', 'edge'].includes(distanceBucket)) {
+    return { ok: false, error: 'distanceBucket must be inside or edge' };
+  }
+  const window = eventAttendanceWindow(event);
+  if (!window.ok) {
+    return window;
+  }
+  const now = Date.now();
+  if (now < window.start || now > window.end) {
+    return { ok: false, status: 409, error: 'attendance claim is outside the event window' };
+  }
+  const eventCommitment = sha256Hex(stableStringify({
+    eventId: event.id,
+    organizer: event.body?.organizer || '',
+    eventType: event.body?.eventType || '',
+    date: event.body?.date || '',
+    geofence: {
+      lat: event.body?.lat || null,
+      lng: event.body?.lng || null,
+      radiusMeters: event.body?.geofenceRadiusMeters || 250
+    }
+  }));
+  const nullifierHash = sha256Hex(`${event.id}:${contactCode}`);
+  if (attendanceByNullifier.has(nullifierHash)) {
+    return { ok: false, status: 409, error: 'attendance credit already exists for this event' };
+  }
+  return {
+    ok: true,
+    event,
+    claim: {
+      id: sha256Hex(`${event.id}:${contactCode}:${proofSuite}`),
+      schema: 'groundwork.attendance.credit.v1',
+      eventId: event.id,
+      eventCommitment,
+      organizer: String(event.body?.organizer || 'Groundwork').slice(0, 80),
+      eventType: String(event.body?.eventType || 'community').slice(0, 48),
+      contactHash: sha256Hex(contactCode),
+      nullifierHash,
+      proofSuite,
+      assurance: 'low',
+      status: 'credited',
+      distanceBucket,
+      accuracyBucket: String(proof.accuracyBucket || 'unknown').slice(0, 32),
+      timeBucket: new Date(now).toISOString().slice(0, 13),
+      issuedAt: now,
+      expiresAt: now + 180 * 24 * 60 * 60_000,
+      publicRule: 'No attendee list or exact location is stored.'
+    }
+  };
+}
+
+function attendanceCreditsForContact(contactCode) {
+  const contactHash = sha256Hex(String(contactCode || '').trim());
+  return attendanceClaims
+    .filter((claim) => claim.contactHash === contactHash)
+    .sort((a, b) => b.issuedAt - a.issuedAt || b.receivedAt - a.receivedAt)
+    .slice(0, 500);
+}
+
 function eventVisibleForQuery(event, query) {
   if (query.kind && event.kind !== query.kind) return false;
   if (query.tile && event.tile !== query.tile) return false;
@@ -461,6 +789,66 @@ function queryEvents(query) {
   return result.slice(0, query.limit);
 }
 
+function sanitizeProfileBody(body) {
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  return {
+    schema: String(source.schema || 'groundwork.profile.v1').slice(0, 64),
+    alias: String(source.alias || source.handle || 'Unknown').slice(0, 48),
+    handle: String(source.handle || source.alias || 'Unknown').slice(0, 48),
+    displayName: String(source.displayName || source.alias || source.handle || '').slice(0, 80),
+    inboxId: String(source.inboxId || '').slice(0, 128),
+    contactCode: String(source.contactCode || source.inboxId || '').slice(0, 128),
+    trustPhraseHash: String(source.trustPhraseHash || '').slice(0, 128),
+    homeSector: String(source.homeSector || '').slice(0, 64),
+    updatedAt: String(source.updatedAt || '').slice(0, 40)
+  };
+}
+
+function deriveUsers(query = {}) {
+  const profiles = events
+    .filter((event) => event.kind === 'profile_card')
+    .filter((event) => event.scope !== 'private')
+    .filter((event) => !query.author || event.author === query.author)
+    .filter((event) => !query.since || event.createdAt >= query.since)
+    .filter((event) => !query.until || event.createdAt <= query.until)
+    .sort((a, b) => a.createdAt - b.createdAt || a.receivedAt - b.receivedAt);
+  const byAuthor = new Map();
+
+  for (const event of profiles) {
+    const profile = sanitizeProfileBody(event.body);
+    const previous = byAuthor.get(event.author);
+    const firstSeenAt = previous?.firstSeenAt || event.createdAt;
+    byAuthor.set(event.author, {
+      id: event.author,
+      author: event.author,
+      alias: profile.alias,
+      handle: profile.handle,
+      displayName: profile.displayName,
+      inboxId: profile.inboxId,
+      contactCode: profile.contactCode,
+      trustPhraseHash: profile.trustPhraseHash,
+      homeSector: profile.homeSector,
+      firstSeenAt,
+      lastSeenAt: event.createdAt,
+      updatedAt: profile.updatedAt || new Date(event.createdAt).toISOString(),
+      profileEventId: event.id
+    });
+  }
+
+  let users = Array.from(byAuthor.values());
+  if (query.q) {
+    const needle = query.q.toLowerCase();
+    users = users.filter((user) => {
+      return user.alias.toLowerCase().includes(needle)
+        || user.handle.toLowerCase().includes(needle)
+        || user.displayName.toLowerCase().includes(needle)
+        || user.contactCode.toLowerCase().includes(needle);
+    });
+  }
+  users.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  return users.slice(0, query.limit || 100);
+}
+
 function parseQuery(urlObj) {
   const qs = urlObj.searchParams;
   return {
@@ -474,6 +862,17 @@ function parseQuery(urlObj) {
     limit: Math.min(Number(qs.get('limit') || 100), 500),
     includePrivate: false,
     includeExpired: qs.get('includeExpired') === 'true'
+  };
+}
+
+function parseUsersQuery(urlObj) {
+  const qs = urlObj.searchParams;
+  return {
+    q: qs.get('q') || '',
+    author: qs.get('author') || '',
+    since: qs.get('since') ? Number(qs.get('since')) : 0,
+    until: qs.get('until') ? Number(qs.get('until')) : 0,
+    limit: Math.min(Number(qs.get('limit') || 100), 500)
   };
 }
 
@@ -582,6 +981,7 @@ function readJsonBody(req, res, callback) {
 
 loadEvents();
 loadStones();
+loadAttendanceClaims();
 garden = openCanopy(DATA_DIR);
 
 const server = http.createServer(async (req, res) => {
@@ -599,6 +999,13 @@ const server = http.createServer(async (req, res) => {
       activeStreams: subscribers.size,
       supportedKinds: Array.from(ALLOWED_KINDS),
       postLanes: POST_LANES,
+      attendanceCredits: attendanceClaims.length,
+      attendancePolicy: attendanceProofPolicy(),
+      signatures: {
+        required: REQUIRE_EVENT_SIGNATURES,
+        schema: 'groundwork.event.sig.v1',
+        alg: 'ECDSA-P-256-SHA256'
+      },
       nostr: await mirrorPolicyWithKey(NOSTR_CONFIG, PUBLIC_KINDS),
       canopy: {
         active: true,
@@ -613,6 +1020,29 @@ const server = http.createServer(async (req, res) => {
     const query = parseQuery(urlObj);
     query.includePrivate = false;
     return json(res, 200, { ok: true, events: queryEvents(query) });
+  }
+
+  if (req.method === 'GET' && urlObj.pathname === '/v1/users') {
+    return json(res, 200, {
+      ok: true,
+      users: deriveUsers(parseUsersQuery(urlObj)),
+      source: '/v1/events?kind=profile_card',
+      rule: 'Derived from contact-card events. Recovery words, secrets, exact location, and private organizing details do not belong here.'
+    });
+  }
+
+  if (req.method === 'GET' && urlObj.pathname === '/v1/attendance/policy') {
+    return json(res, 200, { ok: true, policy: attendanceProofPolicy() });
+  }
+
+  if (req.method === 'GET' && urlObj.pathname.startsWith('/v1/attendance/credits/')) {
+    const contactCode = decodeURIComponent(urlObj.pathname.replace('/v1/attendance/credits/', ''));
+    if (!contactCode) return badRequest(res, 'contact code is required');
+    return json(res, 200, {
+      ok: true,
+      credits: attendanceCreditsForContact(contactCode),
+      rule: 'Returned only for the requested contact code. Public event feeds never expose attendee lists.'
+    });
   }
 
   if (req.method === 'GET' && urlObj.pathname.startsWith('/v1/inbox/')) {
@@ -676,7 +1106,7 @@ const server = http.createServer(async (req, res) => {
     if (!rateLimit(req, 30)) {
       return json(res, 429, { ok: false, error: 'rate limited' });
     }
-    return readJsonBody(req, res, (payload) => {
+    return readJsonBody(req, res, async (payload) => {
       const checked = readBundle(payload, garden);
       if (!checked.ok) {
         return badRequest(res, checked.error);
@@ -955,8 +1385,15 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       summary: 'Public posts go to the public relay log and may be mirrored with Nostr-compatible transport. Private posts go only to recipient inboxes. GRTAP proofs are not posts.',
       lanes: POST_LANES,
+      signatures: {
+        required: REQUIRE_EVENT_SIGNATURES,
+        schema: 'groundwork.event.sig.v1',
+        alg: 'ECDSA-P-256-SHA256',
+        rule: 'Event signatures cover the final relay event id, lane, recipient, timestamps, and body.'
+      },
       nostr: '/v1/nostr/policy',
       publicKinds: Array.from(PUBLIC_KINDS),
+      identityKinds: Array.from(IDENTITY_KINDS),
       privateKinds: ['dm', 'any supported kind with scope=private and recipient set']
     });
   }
@@ -978,14 +1415,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && urlObj.pathname === '/v1/nostr/publish') {
-    if (!rateLimit(req, 10)) {
-      return json(res, 429, { ok: false, error: 'rate limited' });
-    }
     if (!NOSTR_CONFIG.enabled) {
       return json(res, 403, { ok: false, error: 'Nostr publishing disabled' });
     }
     if (!NOSTR_CONFIG.relays.length) {
       return json(res, 503, { ok: false, error: 'Nostr mirror relays are not configured' });
+    }
+    if (!rateLimit(req, 10)) {
+      return json(res, 429, { ok: false, error: 'rate limited' });
     }
     return readJsonBody(req, res, async (payload) => {
       try {
@@ -1011,7 +1448,7 @@ const server = http.createServer(async (req, res) => {
     if (!rateLimit(req)) {
       return json(res, 429, { ok: false, error: 'rate limited' });
     }
-    return readJsonBody(req, res, (payload) => {
+    return readJsonBody(req, res, async (payload) => {
       const batch = Array.isArray(payload) ? payload : [payload];
       if (!batch.length) {
         return badRequest(res, 'empty batch');
@@ -1021,7 +1458,7 @@ const server = http.createServer(async (req, res) => {
       }
       const stored = [];
       for (const item of batch) {
-        const checked = validateEvent(item);
+        const checked = await validateEvent(item);
         if (!checked.ok) {
           return badRequest(res, checked.error);
         }
@@ -1038,11 +1475,29 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
+  if (req.method === 'POST' && urlObj.pathname === '/v1/attendance/geofence/claim') {
+    if (!rateLimit(req, 30)) {
+      return json(res, 429, { ok: false, error: 'rate limited' });
+    }
+    return readJsonBody(req, res, (payload) => {
+      const checked = validateAttendanceClaim(payload);
+      if (!checked.ok) {
+        return json(res, checked.status || 400, { ok: false, error: checked.error });
+      }
+      const credit = appendAttendanceClaim(checked.claim);
+      return json(res, 201, {
+        ok: true,
+        credit,
+        warning: 'browser-geofence-v0 is privacy-preserving but spoofable; future native suites can raise assurance.'
+      });
+    });
+  }
+
   if (req.method === 'GET' && urlObj.pathname === '/') {
     return text(
       res,
       200,
-      `${RELAY_NAME}\n\nEndpoints:\nGET  /health\nGET  /v1/transport/policy\nGET  /v1/nostr/policy\nGET  /v1/nostr/events\nPOST /v1/nostr/publish\nGET  /v1/events\nPOST /v1/events\nGET  /v1/inbox/:recipient\nGET  /v1/stream\nGET  /v1/export.ndjson\nGET  /v1/canopy/seed\nPOST /v1/canopy/shade\nPOST /v1/canopy/hold\nPOST /v1/canopy/signal\nPOST /v1/lantern/glow\nPOST /v1/lantern/mark\n`
+      `${RELAY_NAME}\n\nEndpoints:\nGET  /health\nGET  /v1/transport/policy\nGET  /v1/attendance/policy\nGET  /v1/attendance/credits/:contactCode\nPOST /v1/attendance/geofence/claim\nGET  /v1/nostr/policy\nGET  /v1/nostr/events\nPOST /v1/nostr/publish\nGET  /v1/users\nGET  /v1/events\nPOST /v1/events\nGET  /v1/inbox/:recipient\nGET  /v1/stream\nGET  /v1/export.ndjson\nGET  /v1/canopy/seed\nPOST /v1/canopy/shade\nPOST /v1/canopy/hold\nPOST /v1/canopy/signal\nPOST /v1/lantern/glow\nPOST /v1/lantern/mark\n`
     );
   }
 

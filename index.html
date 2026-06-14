@@ -31,6 +31,7 @@
 <a class="tab" data-route="secure" href="#secure">Profile</a>
 <a class="tab" data-route="inbox" href="#inbox">Inbox</a>
 <a class="tab" data-route="relays" href="#relays">Relays</a>
+<a class="tab" data-route="privacy" href="#privacy">Privacy</a>
 <a class="tab" data-route="about" href="#about">About</a>
 </nav>
 <main class="shell">
@@ -296,7 +297,7 @@
 <p class="eyebrow">MICRO JOBS</p>
 <h2>Post a simple neighborhood task</h2>
 </div>
-<a class="button small" href="#planner">Need a planting plan?</a>
+<a class="button small" href="#planner">Need a plan?</a>
 </div>
 <form class="stack" id="jobForm" novalidate="">
 <label>
@@ -381,6 +382,44 @@
 </div>
 <div class="location-grid">
 <label>
+                Event type
+                <select name="eventType">
+<option value="community">Community</option>
+<option value="resource check">Resource check</option>
+<option value="cleanup">Cleanup</option>
+<option value="mutual aid">Mutual aid</option>
+<option value="outreach">Outreach</option>
+</select>
+</label>
+<label>
+                Sensitivity
+                <select name="sensitivity">
+<option value="community">Community default</option>
+<option value="sensitive">Sensitive gathering</option>
+<option value="private">Private or invite-only</option>
+</select>
+</label>
+</div>
+<div class="location-grid">
+<label>
+                Reconnects
+                <select name="reconnectPolicy">
+<option value="off">Off</option>
+<option value="mutual-opt-in">Mutual opt-in after event</option>
+<option value="organizer-mediated">Organizer mediated</option>
+</select>
+</label>
+<label>
+                Attendance display
+                <select name="attendanceVisibility">
+<option value="foggy">Foggy to public</option>
+<option value="hidden">Hidden</option>
+<option value="organizer-only">Organizer only</option>
+</select>
+</label>
+</div>
+<div class="location-grid">
+<label>
                 Sector
                 <select name="sector" required="">
 <option value="Paseo">Paseo</option>
@@ -431,6 +470,10 @@
 <button class="button small" id="loadBeHeardEventsButton" type="button">Load BeHeard OKC events</button>
 </div>
 </div>
+<div class="callout">
+<strong>V0 host policy</strong>
+<p>Events publish only for partner or manually approved organizers. Unknown organizers create review submissions instead of public event pins.</p>
+</div>
 </section>
 <section class="panel">
 <div class="panel-head">
@@ -449,36 +492,37 @@
 <section class="panel">
 <div class="panel-head">
 <div>
-<p class="eyebrow">GERMINATE / PLANTING PLANNER</p>
-<h2>Generate a small permaculture-minded plan</h2>
+<p class="eyebrow">GROUNDWORK PLANNER</p>
+<h2>Shape a practical neighborhood plan</h2>
 </div>
 </div>
 <form class="stack" id="plannerForm" novalidate="">
 <label>
               Project type
               <select name="projectType" required="">
-<option value="fruit tree guild">Fruit tree guild</option>
-<option value="native pollinator bed">Native pollinator bed</option>
-<option value="rain garden">Rain garden</option>
-<option value="annual food patch">Annual food patch</option>
-<option value="shade tree care">Shade tree care</option>
+<option value="resource check">Resource check</option>
+<option value="small cleanup">Small cleanup</option>
+<option value="mutual aid run">Mutual aid run</option>
+<option value="event prep">Event prep</option>
+<option value="planting or shade care">Planting or shade care</option>
+<option value="repair or maintenance">Repair or maintenance</option>
 </select>
 </label>
 <label>
-              Species or focus
-              <input maxlength="60" name="species" placeholder="peach, okra, milkweed, pecan" required="" type="text"/>
+              Focus
+              <input maxlength="60" name="species" placeholder="water stop, alley pickup, shade tree, repair bench" required="" type="text"/>
 </label>
 <div class="location-grid">
 <label>
-                Sun
+                Conditions
                 <select name="sun" required="">
-<option value="full sun">Full sun</option>
-<option value="part sun">Part sun</option>
-<option value="mostly shade">Mostly shade</option>
+<option value="easy daylight access">Easy daylight access</option>
+<option value="mixed access">Mixed access</option>
+<option value="low-light or after-hours">Low-light or after-hours</option>
 </select>
 </label>
 <label>
-                Water access
+                Supplies
                 <select name="waterAccess" required="">
 <option value="easy">Easy</option>
 <option value="limited">Limited</option>
@@ -488,12 +532,12 @@
 </div>
 <div class="location-grid">
 <label>
-                Soil
+                Site texture
                 <select name="soil" required="">
 <option value="unknown">Unknown</option>
-<option value="clay">Clay</option>
-<option value="sandy">Sandy</option>
-<option value="loam">Loam</option>
+<option value="open sidewalk">Open sidewalk</option>
+<option value="street edge">Street edge</option>
+<option value="park or yard">Park or yard</option>
 <option value="compacted urban">Compacted urban</option>
 </select>
 </label>
@@ -508,11 +552,11 @@
 </div>
 <label>
               Goal
-              <input maxlength="120" name="goal" placeholder="shade for walkers, fruit later, pollinator support" required="" type="text"/>
+              <input maxlength="120" name="goal" placeholder="make it easier to walk, gather supplies, care for a block" required="" type="text"/>
 </label>
 <label>
               One-sentence request
-              <input maxlength="140" name="request" placeholder="Need a low-water starter plan for one young peach tree and companions" required="" type="text"/>
+              <input maxlength="140" name="request" placeholder="Need a small Saturday plan for checking water stops near the library" required="" type="text"/>
 </label>
 <button class="button primary" type="submit">Generate plan</button>
 </form>
@@ -521,7 +565,7 @@
 <div class="panel-head">
 <div>
 <p class="eyebrow">LATEST PLANS</p>
-<h2>Small and slow outputs</h2>
+<h2>Ready next steps</h2>
 </div>
 </div>
 <div aria-live="polite" class="card-list" id="plannerList"></div>
@@ -529,12 +573,21 @@
 </div>
 </section>
 <section class="view" id="view-groups">
+<section class="panel group-nearby-panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">ACTIVE NEARBY</p>
+<h2>Find people already moving</h2>
+</div>
+</div>
+<div aria-live="polite" class="nearby-group-list" id="nearbyGroupList"></div>
+</section>
 <div class="panel-grid two-up">
 <section class="panel">
 <div class="panel-head">
 <div>
-<p class="eyebrow">GROUP SUBMAPS</p>
-<h2>Create or join a group</h2>
+<p class="eyebrow">START OR JOIN</p>
+<h2>Make a group space</h2>
 </div>
 </div>
 <div class="stack">
@@ -547,12 +600,12 @@
 </form>
 <div class="callout">
 <strong>How groups work</strong>
-<p>Create a group to get a shareable group ID. Anyone with the ID can join and see group-scoped pins. Group pins read from the group inbox only; they never appear on the public map or public mirror.</p>
+<p>Groups are local submaps for people coordinating around a place, errand, route, or project. A copied group invite includes the group ID and encryption secret; group pins are encrypted before relay sync and never appear on the public map or public mirror.</p>
 </div>
 <form class="stack" id="joinGroupForm" novalidate="">
 <label>
-                Group ID
-                <input maxlength="36" name="groupId" placeholder="Paste a group ID to join" required="" type="text"/>
+                Group invite
+                <input maxlength="128" name="groupId" placeholder="Paste a group invite to join" required="" type="text"/>
 </label>
 <button class="button" type="submit">Join group</button>
 </form>
@@ -562,7 +615,7 @@
 <div class="panel-head">
 <div>
 <p class="eyebrow">YOUR GROUPS</p>
-<h2>Joined submaps</h2>
+<h2>Your spaces</h2>
 </div>
 </div>
 <div aria-live="polite" class="card-list" id="groupList"></div>
@@ -595,8 +648,12 @@
 <div class="identity-card" id="identityCard"></div>
 <div class="identity-card lifetime-card" id="lifetimeCostCard" aria-live="polite"></div>
 <div class="stack compact">
-<button class="button" id="regenIdentityButton" type="button">Rotate local identity</button>
+<button class="button" id="regenIdentityButton" type="button">Start fresh contact card</button>
 <button class="button" id="copyTrustPhraseButton" type="button">Copy trust phrase</button>
+<button class="button primary" id="saveDevicePassButton" type="button">Save device pass</button>
+<label class="button upload-button" for="restoreDevicePassInput">Restore device pass</label>
+<input accept="application/json" class="hidden" id="restoreDevicePassInput" type="file"/>
+<p class="help">A device pass lets another browser use this same contact card and inbox. It is encrypted with a passphrase; keep both private.</p>
 </div>
 </section>
 <section class="panel">
@@ -614,6 +671,10 @@
 <label>
               Trust phrase
               <input maxlength="64" name="phrase" placeholder="oak / heron / 41" required="" type="text"/>
+</label>
+<label>
+              Contact code
+              <input maxlength="128" name="inboxId" placeholder="gw-cedarwren" type="text"/>
 </label>
 <button class="button primary" type="submit">Save contact</button>
 </form>
@@ -641,7 +702,7 @@
               <select name="topic" required="">
 <option value="resource follow-up">Resource follow-up</option>
 <option value="job response">Job response</option>
-<option value="planting plan">Planting plan</option>
+<option value="project plan">Project plan</option>
 <option value="general">General</option>
 </select>
 </label>
@@ -703,6 +764,151 @@
 </section>
 </div>
 </section>
+<section class="view" id="view-privacy">
+<div class="panel-grid two-up">
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">DATA USE / PRIVACY</p>
+<h2>Groundwork privacy policy</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p><strong>Last updated: May 20, 2026.</strong> Groundwork is built to be useful without becoming a dossier system. The design goal is simple: collect less, keep sensitive context on your device when possible, and split public civic records from private coordination and proof records.</p>
+<p>This policy describes the current Groundwork OKC website and relay prototype. It is written to match the code: public posts are public, direct-message bodies and group pin bodies are encrypted before relay sync, private relay records are recipient-scoped, and proof records use hashes, nullifiers, buckets, and blind signatures where that support exists.</p>
+</div>
+</section>
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">SHORT VERSION</p>
+<h2>The privacy posture</h2>
+</div>
+</div>
+<ul class="checklist">
+<li>No ad tracking, behavioral ads, payment collection, government ID collection, or account passwords are part of this build.</li>
+<li>Your browser keeps your contact card, contacts, group list, home base, travel preferences, local trip stats, and local event log in local storage. Direct-message bodies are stored as encrypted envelopes and decrypted in memory for display when your key is available.</li>
+<li>Public map posts, public event posts, public jobs, and public planner requests are shared with configured relays and may be exported or publicly mirrored.</li>
+<li>Direct-message bodies and group pin bodies are encrypted in the browser before relay sync. Message metadata, group IDs, recipient inboxes, topics, and timing remain visible to the relay.</li>
+<li>Relay events are signed by the browser contact card so relays can reject unsigned writes and detect tampering.</li>
+<li>Attendance claims check exact location in the browser. The relay stores a credit with hashes and coarse buckets, not a public attendance roster or exact attendance coordinate.</li>
+</ul>
+</section>
+</div>
+<div class="panel-grid two-up">
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">LOCAL FIRST</p>
+<h2>What stays on your device</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>Groundwork stores its working state in your browser under the Groundwork local storage key. That can include your generated alias, device ID, inbox/contact code, trust phrase, saved contacts, joined groups, relay list, local posts, home base, comfort radius, travel cost settings, and trip totals.</p>
+<p>A device pass export contains your contact card, contact code, relays, contacts, groups, and local cryptographic keys so another browser can restore the same Groundwork presence. Device passes are encrypted with a passphrase. Treat both the file and passphrase like private keys to your contact card.</p>
+<p>Browser location is used only when you ask for it, such as centering the map, attaching a place, setting a home base, checking arrival, or making an attendance claim. Saved home base and trip stats stay in browser storage unless you export or import them yourself.</p>
+</div>
+</section>
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">RELAY LANES</p>
+<h2>What can leave your device</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p><strong>Public lane.</strong> Public pins, confirmations, ratings, notes, photos, public events, jobs, and planner requests are sent to configured relays. These records may include place names, addresses, coordinates, timestamps, your alias, and your device author ID. Public records can appear in public feeds, streams, exports, and public mirrors.</p>
+<p><strong>Identity lane.</strong> Contact cards help people find and message a pseudonymous contact. They include alias/display name, inbox/contact code, a hashed trust phrase, and update timestamps. They must not include recovery words, legal identity, phone numbers, secrets, exact home location, or partner case context.</p>
+<p><strong>Signature layer.</strong> The browser signs relay events with a contact-card signing key. The signature covers the final relay event ID, lane, recipient, timestamp, and body. This helps reject unsigned writes and detect tampering, but it does not hide metadata.</p>
+<p><strong>Private lane.</strong> Group pins and direct messages are written for a specific recipient inbox and are read through that inbox path. They are not returned by the public events feed, stream, export, or Nostr mirror. Direct-message bodies and group pin bodies are encrypted in the browser, but relay-visible metadata remains. Do not put legal names, medical details, immigration status, precise shelter locations, or other high-risk facts in metadata, titles, or public posts.</p>
+<p><strong>Proof lane.</strong> Capability, attendance, and safety-proof endpoints are separate from posts. They are designed to store minimal replay and safety records, such as hashed scopes, nullifier hashes, coarse time buckets, and expiration timestamps.</p>
+</div>
+</section>
+</div>
+<div class="panel-grid two-up">
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">LOCATION / ATTENDANCE</p>
+<h2>How location is handled</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>Map browsing loads OpenStreetMap map tiles. Place search and reverse geocoding use OpenStreetMap Nominatim, and quest discovery can call public Overpass endpoints. Those services may receive normal request information such as IP address, browser details, map area, or search text.</p>
+<p>For browser-geofence attendance, Groundwork checks your exact location locally against the event geofence. The relay receives the event ID, your contact code during submission, and a proof envelope with coarse distance, accuracy, and time buckets. The stored attendance credit keeps hashes and buckets, not your exact coordinates and not a public attendance roster.</p>
+</div>
+</section>
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">SERVICE PROVIDERS</p>
+<h2>Who else may see requests</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>The static site may be served by Cloudflare Pages or a similar host. The current page loads Leaflet from unpkg and exifr from jsDelivr. Relays are configurable; the default relay is <code>https://relay.groundworkokc.org</code>.</p>
+<p>Groundwork does not currently set its own cookies for tracking. Hosts, CDNs, map providers, and relays may create their own operational logs, including IP address, timestamps, URLs requested, and browser metadata. The Groundwork relay also keeps short-lived in-memory IP rate-limit counters for write protection.</p>
+</div>
+</section>
+</div>
+<div class="panel-grid two-up">
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">NO SALE / NO ADS</p>
+<h2>How data is used</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>Groundwork uses data to show civic resources, coordinate groups, deliver recipient-scoped messages, restore contact cards, protect relays from spam and replay, and issue privacy-preserving participation or capability credits.</p>
+<p>Groundwork does not sell personal information. Groundwork does not share data for behavioral advertising. Groundwork does not build public attendance rosters, nearby-user maps, legal identity records, vulnerability labels, global reputation scores, or relationship graph explorers.</p>
+</div>
+</section>
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">LEGAL REQUESTS</p>
+<h2>What can be produced</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>Groundwork cannot promise that no legal demand will ever arrive. The privacy strategy is to avoid holding high-risk identity records in the first place. If a valid legal request is received, the operator can only review and produce records that exist on the relevant site, relay, host, CDN, or device.</p>
+<p>Where legally allowed, the operator should reject overbroad requests, disclose only what is required, and avoid turning safety or coordination systems into identity systems. Public posts may be durable and widely copied. Encrypted DM envelopes, private group records, contact cards, hashes, nullifiers, and operational logs may exist on relays or infrastructure depending on the relay you use.</p>
+</div>
+</section>
+</div>
+<div class="panel-grid two-up">
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">CONTROL</p>
+<h2>Your choices</h2>
+</div>
+</div>
+<ul class="checklist">
+<li>Use a pseudonymous alias and avoid putting legal identity into posts, notes, messages, photos, or event requests.</li>
+<li>Clear your browser storage to remove local Groundwork data from that browser.</li>
+<li>Export or import your own JSON when you want portability.</li>
+<li>Start a fresh contact card if you want a new local identity.</li>
+<li>Choose which relay URLs your browser syncs with.</li>
+<li>Ask a relay operator for access, correction, deletion, or a copy of relay-held records where technically and legally possible.</li>
+</ul>
+</section>
+<section class="panel">
+<div class="panel-head">
+<div>
+<p class="eyebrow">LIMITS</p>
+<h2>Current boundaries</h2>
+</div>
+</div>
+<div class="stack prose policy-copy">
+<p>Groundwork is a prototype. It is privacy-centered, but it is not magic anonymity. Browser fingerprinting, network logs, screenshots, copied public records, compromised devices, malicious relays, and physical surveillance are outside what the code can fully prevent.</p>
+<p>Direct-message and group pin bodies are encrypted, but sender, recipient, topic, group ID, timing, and relay-routing metadata are still visible to relays. Public posts are meant to be public. Photos may contain identifying details even when EXIF is stripped by a device or browser. Children under 13 should not use Groundwork without a parent or guardian.</p>
+<p>Privacy requests should go to the Groundwork operator for the relay or website you are using. A dedicated privacy contact should be published before broad public launch.</p>
+</div>
+</section>
+</div>
+</section>
 <section class="view" id="view-about">
 <div class="panel-grid two-up">
 <section class="panel">
@@ -714,8 +920,8 @@
 </div>
 <div class="stack prose">
 <p>Groundwork dignifies the city by making it legible to everyone who lives in it.</p>
-<p>The public map tracks water fountains, restrooms, outlets, shade, gardens, fishing spots, and civic resources. Group submaps let fishing crews, planting teams, cleanup routes, and trusted networks share pins without exposing them to the open map.</p>
-<p>Jobs post simple neighborhood tasks. The planner generates permaculture-minded planting guides. The inbox queues relay-ready private messages. Pin scorecards now carry accessibility details, confirmations, ratings, notes, and added photos locally first.</p>
+<p>The public map tracks water fountains, restrooms, outlets, shade, gardens, fishing spots, and civic resources. Group spaces let crews, teams, cleanup routes, and trusted networks share pins without exposing them to the open map.</p>
+<p>Jobs post simple neighborhood tasks. The planner shapes small practical plans for projects, errands, care work, and stewardship. The inbox queues relay-ready private messages. Pin scorecards carry accessibility details, confirmations, ratings, notes, and added photos locally first.</p>
 </div>
 </section>
 <section class="panel">
@@ -727,12 +933,12 @@
 </div>
 <ul class="checklist">
 <li>Public map: water, restrooms, outlets, shade, gardens, fishing spots, bike racks, and trash cans</li>
-<li>Group submaps: private scoped pins for crews and teams</li>
+<li>Group spaces: active nearby groups and private scoped pins for crews and teams</li>
 <li>Tap-to-place or geolocated resource submission</li>
 <li>Accessibility status: ADA, wheelchair reach, and path surface</li>
 <li>Pin scorecards: confirmations, ratings, notes, and added photos</li>
 <li>Simple jobs with sentence, price, and optional photo</li>
-<li>Germinate / planting planner with permaculture guidance</li>
+<li>General planner for neighborhood projects, routes, care work, and stewardship</li>
 <li>Trust phrase card and saved contacts</li>
 <li>Relay-ready local inbox</li>
 <li>JSON export and import for portability</li>
